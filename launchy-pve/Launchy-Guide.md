@@ -1,0 +1,69 @@
+# Launchy on Proxmox VE
+
+Run the script interactively as root on an updated amd64 PVE node with quorum. New installs use a Debian 13 unprivileged LXC with DHCP on vmbr0, 1 CPU, 1 GiB RAM, 512 MiB swap and 12 GiB disk. You can set CTID, STORAGE, TEMPLATE_STORAGE or BRIDGE for new installs. Existing containers retain their resources. Allow extra disk and memory if the Caddy builder fallback is needed.
+
+## Prepare
+
+1. Choose a lowercase hostname in a public zone you control at ClouDNS, such as start.example.com. Let's Encrypt certificates appear in public certificate transparency logs. No public A or AAAA record is required.
+2. In ClouDNS API & Resellers, create a dedicated API credential with zone access limited to the needed zone. Restrict its source IP to your outbound public address if stable. Enter an API user ID such as 12345 or sub:12345 for an API sub-user, then the API password. The password is hidden and stored in /etc/launchy/dns.env inside the CT. Protect PVE backups accordingly.
+3. Enter allowed IPv4 source networks such as 192.168.10.0/24 or multiple space-separated RFC1918 networks. Use the smallest relevant ranges. Permit LAN TCP 443 to the CT. Do not add WAN forwarding, HAProxy or public tunnels. Allow outbound HTTPS, DNS and access to public DNS resolvers 1.1.1.1 and 9.9.9.9 for validation.
+4. For migration, take a full PVE backup, check free disk space and confirm the original Launchy container is running. The migration assumes the original unmodified Debian 13 installation and image. It preserves users, JWT secret and data. It does not upgrade the application. Check or change the existing admin password.
+
+## Install or migrate
+
+Copy launchy-pve.sh to the PVE node. Run one command, replacing 123 with the actual CT ID for migration.
+
+```bash
+bash launchy-pve.sh --upgrade 123
+# Or create a new LXC
+bash launchy-pve.sh
+```
+
+Reserve the reported address in DHCP. In pfSense DNS Resolver add a host override pointing the chosen name to this address. Caddy binds that specific IP. If it changes, edit /var/lib/launchy-caddy/Caddyfile and restart launchy-caddy. Use HTTPS explicitly. New installations store a random admin password in /root/launchy-initial-password inside the CT. Change it and remove the file. The old Compose file in a migrated checkout is obsolete. Do not run docker compose from /opt/launchy.
+
+## Verify from an allowed workstation
+
+Replace the sample host and IP. Expect a valid certificate, a working dashboard, HTTP 403 for the registration endpoint and no direct connection on port 3080. A client outside the trusted ranges should receive 403 or a network denial.
+
+```bash
+curl -I https://start.example.com/
+curl -i https://start.example.com/api/auth/register
+curl --connect-timeout 3 http://192.168.10.45:3080/
+```
+
+The registration block is at Caddy. Processes inside the dedicated LXC can still reach the registration API directly. Anonymous shared pages are also restricted to the LAN.
+
+## Inside the LXC
+
+Enter with `pct enter 123` on the node. Run as root.
+
+| Command | Purpose |
+|---|---|
+| launchy status | Show current revision, last check, backup IDs and service status |
+| launchy check | Compare against upstream main without deploying |
+| launchy version | Print installed Git revision |
+| launchy update | Manually build upstream main, back up, deploy, check and revert on failure |
+| launchy backup | Briefly stop Launchy and save data and .env |
+| launchy restore ID | Restore a selected local backup after confirmation |
+| launchy rollback | Restore the snapshot from before the last deployment or restore |
+| launchy user-add alice | Create an account with a hidden password prompt |
+| launchy logs | Follow application logs |
+| launchy restart | Restart and check Launchy |
+
+The daily timer checks main within an hour after midnight, with catch-up after downtime. Results appear in launchy status and the journal. There are no push notifications or automatic application deployments. Review main before updating. Caddy renews certificates automatically. Caddy binary, Docker and OS maintenance are separate manual tasks.
+
+Backups are in /var/lib/launchy-manager/backups. They rely on the matching local Docker image. Avoid image pruning. Restores replace all application data including changes made since the snapshot. Keep independent full CT backups and monitor disk usage. There is no automatic backup deletion. A root-page HTTP check cannot verify every application feature.
+
+## Troubleshooting
+
+```bash
+journalctl -u launchy-caddy -n 60
+journalctl -u launchy-check -n 30
+systemctl list-timers launchy-check.timer
+docker port launchy
+df -h /
+```
+
+For ACME failures check the API ID type, zone permissions, outbound IP restrictions, public DNS propagation and CAA. After editing /etc/launchy/dns.env run systemctl restart launchy-caddy. Caddy retries issuance. Do not rerun a fresh installation to fix certificate errors. If migration fails, inspect the CT and restore the pre-migration PVE backup if needed.
+
+[ClouDNS module](https://github.com/caddy-dns/cloudns) · [Caddy HTTPS](https://caddyserver.com/docs/automatic-https) · [Launchy](https://github.com/Progerance/launchy)

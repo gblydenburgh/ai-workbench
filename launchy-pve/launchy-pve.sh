@@ -1,0 +1,446 @@
+#!/usr/bin/env bash
+# Run interactively on the PVE node: bash launchy-pve.sh [--upgrade CTID]
+# Fresh installs support CTID, STORAGE, TEMPLATE_STORAGE and BRIDGE overrides.
+set -Eeuo pipefail
+umask 077
+die() { echo "Launchy: $*" >&2; exit 1; }
+[[ $EUID == 0 && $(uname -m) == x86_64 ]] || die "Requires amd64 and root."
+for tool in pct pveam pvesh pvesm ip python3; do command -v "$tool" >/dev/null || die "Missing $tool. Run on the PVE host."; done
+mode=new
+if (( $# )); then
+  [[ $# == 2 && $1 == --upgrade && $2 =~ ^[1-9][0-9]{2,8}$ ]] || die "Usage: bash launchy-pve.sh [--upgrade CTID]"
+  mode=upgrade
+  id=$2
+fi
+guest() { pct exec "$id" -- "$@"; }
+if [[ $mode == upgrade ]]; then
+  guest bash -ec 'test -d /opt/launchy/.git && test -f /opt/launchy/data/launchy.db && test -f /opt/launchy/.env && test ! -e /var/lib/launchy-manager && docker inspect launchy >/dev/null && grep -q "^VERSION_CODENAME=trixie" /etc/os-release' || die "Expected a running original Launchy Debian 13 CT. Already managed? Use launchy update."
+  read -rp "Back up CT $id first. Type its ID to migrate it in place: " confirm
+  [[ $confirm == "$id" ]] || die "Cancelled"
+fi
+read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
+read -rp 'Trusted IPv4 LAN CIDR(s), space separated: ' networks
+read -rp 'ACME email: ' email
+read -rp 'ClouDNS API user ID, or sub:12345 for a sub-user: ' authid
+key=CLOUDNS_AUTH_ID
+if [[ $authid == sub:* ]]; then key=CLOUDNS_SUB_AUTH_ID; authid=${authid#sub:}; fi
+[[ $authid =~ ^[0-9]+$ ]] || die "Expected a numeric ClouDNS API ID"
+python3 - "$fqdn" "$networks" "$email" <<'VALIDATE'
+import ipaddress as ip,re,sys
+host,nets,email=sys.argv[1:]
+labels=host.split('.')
+if len(host)>253 or len(labels)<2 or not all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in labels):
+    sys.exit('Use a lowercase DNS hostname')
+if not re.fullmatch(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}',email):
+    sys.exit('Invalid email')
+private=list(map(ip.ip_network,['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']))
+if not re.fullmatch(r'[0-9./ ]+',nets) or not nets.split() or not all(any(ip.IPv4Network(n).subnet_of(p) for p in private) for n in nets.split()):
+    sys.exit('Only RFC1918 IPv4 networks are accepted')
+VALIDATE
+IFS= read -rsp 'ClouDNS API password (hidden): ' token
+echo
+[[ -n $token ]] || die "Missing API password"
+if [[ $mode == new ]]; then
+id=${CTID:-$(pvesh get /cluster/nextid)}
+bridge=${BRIDGE:-vmbr0}
+[[ $id =~ ^[1-9][0-9]{2,8}$ ]] || die "Invalid CTID"
+[[ $bridge =~ ^[a-zA-Z0-9_.-]+$ ]] && ip link show dev "$bridge" >/dev/null || die "Check BRIDGE"
+pvesh get /cluster/nextid --vmid "$id" >/dev/null || die "ID $id unavailable"
+choose_storage() {
+  local rows
+  rows=$(pvesm status --content "$1" --enabled 1) || return 1
+  awk -v want="$2" -v preferred="$3" '
+    $3=="active" && (!want || $1==want) {
+      if (!selected || $1==preferred) selected=$1
+    }
+    END {if (!selected) exit 1; print selected}' <<<"$rows"
+}
+disk=$(choose_storage rootdir "${STORAGE:-}" local-lvm) || die "Check STORAGE for container disks"
+cache=$(choose_storage vztmpl "${TEMPLATE_STORAGE:-}" local) || die "Check TEMPLATE_STORAGE"
+echo "Creating Launchy CT $id on $disk, DHCP via $bridge. Template storage: $cache"
+pveam update
+template=$(pveam available --section system | awk '$2 ~ /^debian-13-standard_.*_amd64.tar.(zst|xz|gz)$/ {print $2}' | sort -V | tail -1)
+[[ -n $template ]] || die "Debian 13 template unavailable. Update Proxmox."
+volume="$cache:vztmpl/$template"
+if ! pveam list "$cache" | awk -v v="$volume" '$1==v {found=1} END {exit !found}'; then
+  pveam download "$cache" "$template"
+fi
+pct create "$id" "$volume" --hostname launchy --rootfs "$disk:12" \
+  --cores 1 --memory 1024 --swap 512 --unprivileged 1 --features nesting=1,keyctl=1 \
+  --net0 "name=eth0,bridge=$bridge,ip=dhcp,type=veth" --onboot 0
+failed() {
+  echo "Installation failed. Stopping new CT $id and retaining it for inspection. Check pct status $id." >&2
+  pct stop "$id" || true
+  exit 1
+}
+trap failed ERR INT TERM
+pct start "$id"
+else
+  trap 'echo "Migration interrupted. Inspect CT $id before retrying. Keep the PVE backup." >&2' ERR
+fi
+for i in {1..60}; do
+  addr=$(guest ip -4 -o addr show dev eth0 scope global | awk 'NR==1 {split($4,x,"/");print x[1]}') || addr=''
+  [[ -n $addr ]] && break
+  sleep 2
+done
+python3 - "$addr" <<'ADDRESS'
+import ipaddress as ip,sys
+a=ip.IPv4Address(sys.argv[1])
+if not any(a in ip.ip_network(n) for n in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']):
+    sys.exit('eth0 requires a private IPv4 address')
+ADDRESS
+guest bash -se -- "$mode" "$fqdn" "$networks" "$email" "$addr" <<'GUEST'
+set -euo pipefail
+mode=$1 fqdn=$2 networks=$3 email=$4 addr=$5
+export DEBIAN_FRONTEND=noninteractive
+apt-get -o Acquire::Retries=5 update --error-on=any
+apt-get -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
+if [[ $mode == new ]]; then
+install -d -m 0755 /etc/apt/keyrings
+curl -fsSL --retry 4 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+chmod 644 /etc/apt/keyrings/docker.asc
+echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable' > /etc/apt/sources.list.d/docker.list
+apt-get -o Acquire::Retries=5 update --error-on=any
+apt-get -o Acquire::Retries=5 install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+systemctl enable --now docker
+  mkdir -p /opt/launchy/data
+  secret=$(openssl rand -hex 48)
+  (umask 077; printf 'JWT_SECRET=%s\n' "$secret" > /opt/launchy/.env)
+  unset secret
+fi
+chmod 600 /opt/launchy/.env
+install -d -m 700 /etc/launchy /var/lib/launchy-manager/backups
+id launchy-caddy >/dev/null 2>&1 || useradd -r -d /var/lib/launchy-caddy -s /usr/sbin/nologin launchy-caddy
+install -d -o launchy-caddy -g launchy-caddy -m 700 /var/lib/launchy-caddy
+bin=/usr/local/bin/launchy-caddy
+if ! (curl -fsSL --retry 2 --max-time 180 'https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddy-dns%2Fcloudns' -o "$bin" &&
+      chmod 755 "$bin" && "$bin" list-modules | grep -Fx dns.providers.cloudns); then
+  echo "Building the ClouDNS module with the official Caddy builder..."
+  tmp=$(mktemp -d)
+  docker run --rm --pull always -e GOMAXPROCS=1 -e GOMEMLIMIT=600MiB -v "$tmp:/out" caddy:builder \
+    xcaddy build --with github.com/caddy-dns/cloudns --output /out/caddy </dev/null
+  install -m 755 "$tmp/caddy" "$bin"
+  rm -f "$tmp/caddy"; rmdir "$tmp"
+  "$bin" list-modules | grep -Fx dns.providers.cloudns
+fi
+cat >/var/lib/launchy-manager/compose.yaml <<'YAML'
+services:
+  launchy:
+    image: ${LAUNCHY_IMAGE:?Use the launchy command}
+    container_name: launchy
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:3080:3000"
+    volumes:
+      - /opt/launchy/data:/app/data
+    env_file: /opt/launchy/.env
+    environment:
+      NODE_ENV: production
+      PORT: "3000"
+YAML
+cat >/var/lib/launchy-caddy/Caddyfile <<CADDY
+{
+    admin off
+    auto_https disable_redirects
+    email $email
+    acme_ca https://acme-v02.api.letsencrypt.org/directory
+}
+$fqdn {
+    bind $addr
+    tls {
+        dns cloudns
+        resolvers 1.1.1.1 9.9.9.9
+    }
+    @outside not remote_ip $networks
+    @signup path_regexp signup (?i)^/+api/+auth/+register/*
+    route {
+        respond @outside 403
+        respond @signup 403
+        reverse_proxy 127.0.0.1:3080
+    }
+}
+CADDY
+cat >/etc/systemd/system/launchy-caddy.service <<'SERVICE'
+[Unit]
+Description=Launchy LAN HTTPS (Caddy)
+After=network-online.target docker.service
+Wants=network-online.target
+[Service]
+User=launchy-caddy
+Group=launchy-caddy
+Environment=HOME=/var/lib/launchy-caddy
+EnvironmentFile=/etc/launchy/dns.env
+ExecStart=/usr/local/bin/launchy-caddy run --config /var/lib/launchy-caddy/Caddyfile --adapter caddyfile
+Restart=on-failure
+RestartSec=10
+AmbientCapabilities=CAP_NET_BIND_SERVICE
+CapabilityBoundingSet=CAP_NET_BIND_SERVICE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/launchy-caddy
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+SERVICE
+cat >/etc/systemd/system/launchy-check.service <<'SERVICE'
+[Unit]
+Description=Compare Launchy Git revisions without applying updates
+After=network-online.target
+Wants=network-online.target
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/launchy check
+SERVICE
+cat >/etc/systemd/system/launchy-check.timer <<'TIMER'
+[Unit]
+Description=Daily Launchy update check
+[Timer]
+OnCalendar=daily
+RandomizedDelaySec=1h
+Persistent=true
+[Install]
+WantedBy=timers.target
+TIMER
+cat >/usr/local/sbin/launchy <<'MANAGER'
+#!/usr/bin/python3
+"""Local Launchy management for a dedicated Debian LXC."""
+import datetime, fcntl, getpass, json, os, re, shutil, subprocess, sys, tempfile, time
+from pathlib import Path
+from urllib.request import urlopen, Request
+from urllib.error import HTTPError
+
+root = Path('/opt/launchy')
+state = Path('/var/lib/launchy-manager')
+backups = state / 'backups'
+current = state / 'revision'
+repo = 'https://github.com/Progerance/launchy.git'
+compose = ['docker','compose','-p','launchy','-f',str(state/'compose.yaml')]
+usage = 'launchy check | version | update | backup | restore ID | rollback | status | logs | restart | user-add [NAME]'
+
+def run(*args, capture=False, **kw):
+    p = subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None, **kw)
+    if capture:
+        return p.stdout.strip()
+
+def write(path, value):
+    temp = path.with_suffix('.new')
+    temp.write_text(value+'\n')
+    temp.replace(path)
+
+def revision():
+    return current.read_text().strip()
+
+def image(rev):
+    if not re.fullmatch('[0-9a-f]{40}',rev):
+        raise ValueError('Invalid revision')
+    return 'launchy-local:'+rev
+
+def check():
+    latest = run('git','ls-remote','--exit-code',repo,'refs/heads/main',capture=True,timeout=90).split()[0]
+    image(latest)
+    report = f"{datetime.datetime.now(datetime.timezone.utc).isoformat()} Installed {revision()}  main {latest}  "
+    report += 'Up to date' if latest == revision() else 'Revision differs. Review upstream, then run launchy update manually.'
+    write(state/'last-check',report)
+    print(report)
+    return latest
+
+def build(rev):
+    # The build context must never contain production data or .env.
+    with tempfile.TemporaryDirectory(dir=state) as tmp:
+        run('git','clone','--depth','1','--branch','main',repo,tmp)
+        actual = run('git','-C',tmp,'rev-parse','HEAD',capture=True)
+        if rev and actual != rev:
+            raise ValueError('main moved during download. Review and retry.')
+        run('docker','build','--pull','-t',image(actual),tmp)
+        return actual
+
+def health():
+    for _ in range(45):
+        try:
+            with urlopen('http://127.0.0.1:3080/',timeout=3) as response:
+                if response.status == 200:
+                    return
+        except OSError:
+            pass
+        time.sleep(2)
+    raise RuntimeError('Launchy did not respond on loopback')
+
+def up(rev):
+    run(*compose,'up','-d','--force-recreate','--pull','never',env=dict(os.environ,LAUNCHY_IMAGE=image(rev)))
+    if run('docker','port','launchy','3000/tcp',capture=True) != '127.0.0.1:3080':
+        run('docker','stop','launchy')
+        raise RuntimeError('Unexpected Docker port mapping')
+    health()
+    write(current,rev)
+
+def snapshot():
+    name = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
+    dest = backups/name
+    dest.mkdir()
+    run('docker','stop','launchy')
+    try:
+        run('tar','-C',root,'-czf',dest/'app.tgz','data','.env')
+        write(dest/'revision',revision())
+    except BaseException:
+        shutil.rmtree(dest,ignore_errors=True)
+        run('docker','start','launchy')
+        raise
+    print('Backup',name,flush=True)
+    return dest
+
+def verify(dest):
+    if not re.fullmatch('[0-9]{8}T[0-9]{12}Z',dest.name) or dest.parent != backups:
+        raise ValueError('Use an ID from launchy status')
+    rev = (dest/'revision').read_text().strip()
+    run('docker','image','inspect',image(rev),capture=True)
+    run('tar','-tzf',dest/'app.tgz',capture=True)
+    return rev
+
+def apply_backup(dest):
+    rev = verify(dest)
+    if run('docker','ps','-aq','--filter','name=^/launchy$',capture=True):
+        run('docker','rm','-f','launchy')
+    with tempfile.TemporaryDirectory(dir=root) as tmp:
+        run('tar','-xzf',dest/'app.tgz','-C',tmp)
+        if not (Path(tmp)/'data/launchy.db').is_file() or not (Path(tmp)/'.env').is_file():
+            raise ValueError('Incomplete snapshot')
+        if (root/'data').exists():
+            (root/'data').rename(Path(tmp)/'previous')
+        (Path(tmp)/'data').rename(root/'data')
+        (Path(tmp)/'.env').replace(root/'.env')
+    up(rev)
+
+def change(target=None):
+    if target:
+        verify(target)
+        print('Restore replaces all app data, accounts and settings with the selected snapshot.')
+        if input('Type RESTORE to proceed: ') != 'RESTORE':
+            return
+    else:
+        rev = check()
+        if rev == revision():
+            return
+        build(rev)
+    previous = snapshot()
+    try:
+        if target:
+            apply_backup(target)
+        else:
+            up(rev)
+        write(state/'rollback',previous.name)
+    except BaseException:
+        print('Change failed. Restoring',previous.name,file=sys.stderr)
+        apply_backup(previous)
+        raise
+    print('Running',revision())
+
+def add_user():
+    name = sys.argv[2] if len(sys.argv)>2 else input('Username: ').strip()
+    password = getpass.getpass('New password (12+ characters): ')
+    if not name or len(password)<12 or password != getpass.getpass('Repeat password: '):
+        raise ValueError('Check username, password length and confirmation')
+    data = json.dumps(dict(username=name,password=password,language='en')).encode()
+    try:
+        with urlopen(Request('http://127.0.0.1:3080/api/auth/register',data,{'Content-Type':'application/json'}),timeout=20):
+            print('Created',name)
+    except HTTPError as exc:
+        raise ValueError('Registration failed, HTTP '+str(exc.code)) from None
+
+def main():
+    cmd = sys.argv[1] if len(sys.argv)>1 else 'help'
+    if cmd in ('help','--help','-h'):
+        print(usage)
+        return
+    if os.geteuid():
+        raise ValueError('Run as root inside the Launchy LXC')
+    os.umask(0o077)
+    os.environ['NO_PROXY']='127.0.0.1,localhost'
+    if cmd == 'logs':
+        os.execvp('docker',['docker','logs','--tail','100','-f','launchy'])
+    lock = (state/'lock').open('w')
+    fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
+    if cmd == '_install' and not current.exists():
+        if (root/'.git').exists():
+            rev = run('git','-C',root,'rev-parse','HEAD',capture=True)
+            run('docker','tag',run('docker','inspect','-f','{{.Image}}','launchy',capture=True),image(rev))
+            write(current,rev)
+            saved = snapshot()
+            write(state/'rollback',saved.name)
+            up(rev)
+        else:
+            up(build(None))
+    elif cmd == 'version': print(revision())
+    elif cmd == 'check': check()
+    elif cmd == 'update': change()
+    elif cmd == 'backup':
+        snapshot()
+        run('docker','start','launchy')
+        health()
+    elif cmd == 'rollback': change(backups/(state/'rollback').read_text().strip())
+    elif cmd == 'restore' and len(sys.argv)==3: change(backups/sys.argv[2])
+    elif cmd == 'restart':
+        run('docker','restart','launchy')
+        health()
+    elif cmd == 'user-add': add_user()
+    elif cmd == 'status':
+        print('Installed',revision())
+        if (state/'last-check').exists(): print('Last check:',(state/'last-check').read_text().strip())
+        print('Backup IDs:',*[p.name for p in sorted(backups.iterdir()) if (p/'revision').exists()])
+        run('docker','ps','-a','--filter','name=^/launchy$')
+        run('systemctl','is-active','launchy-caddy','launchy-check.timer')
+        health()
+    else: raise ValueError(usage)
+
+if __name__ == '__main__':
+    try: main()
+    except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,EOFError) as exc:
+        sys.exit('Launchy: '+str(exc))
+MANAGER
+chmod 755 /usr/local/sbin/launchy
+chmod 644 /var/lib/launchy-caddy/Caddyfile
+systemctl daemon-reload
+GUEST
+# Pass credentials over stdin only, never via pct command arguments.
+{
+  printf '%s=%s\n' "$key" "$authid"
+  printf '%s\n' "$token" | python3 -c 'import sys; s=sys.stdin.readline().rstrip("\n"); print("CLOUDNS_AUTH_PASSWORD=\""+s.replace("\\","\\\\").replace(chr(34),"\\"+chr(34))+"\"")'
+} | guest bash -ec 'umask 077; cat >/etc/launchy/dns.env; chmod 600 /etc/launchy/dns.env'
+unset token
+guest bash -se -- "$mode" <<'FINISH'
+set -euo pipefail
+systemd-run --quiet --pipe --wait --collect -p User=launchy-caddy -p EnvironmentFile=/etc/launchy/dns.env \
+  /usr/local/bin/launchy-caddy validate --config /var/lib/launchy-caddy/Caddyfile --adapter caddyfile </dev/null
+/usr/local/sbin/launchy _install </dev/null
+if [[ $1 == new ]]; then
+  umask 077
+  openssl rand -hex 20 >/root/launchy-initial-password
+  docker exec -i launchy node -e '
+    const db = require("better-sqlite3")("/app/data/launchy.db");
+    const hash = require("bcryptjs").hashSync(require("fs").readFileSync(0,"utf8").trim(), 10);
+    if (db.prepare("UPDATE users SET password=? WHERE username=?").run(hash,"admin").changes !== 1) process.exit(1);
+  ' </root/launchy-initial-password
+fi
+systemctl enable --now launchy-check.timer launchy-caddy.service
+systemctl start --no-block launchy-check.service
+FINISH
+if [[ $mode == new ]]; then pct set "$id" --onboot 1; fi
+trap - ERR INT TERM
+echo "CT $id: reserve $addr and set a pfSense host override for $fqdn to $addr."
+echo "Open https://$fqdn from an allowed LAN client. No WAN forwarding."
+if [[ $mode == new ]]; then
+  echo "Username admin. Read once with: pct exec $id -- cat /root/launchy-initial-password"
+  echo "Change it, then delete /root/launchy-initial-password in the CT."
+fi
+echo "Management: pct exec $id -- launchy status"
+echo "Checking ACME issuance and HTTPS for up to 3 minutes..."
+if guest bash -c 'for i in {1..36}; do
+  if curl --noproxy "*" --resolve "$1:443:$2" -s --max-time 4 -o /dev/null -w "%{http_code}" "https://$1/" | grep -Eq "^(200|30[1278]|403)$"; then exit 0; fi
+  sleep 5
+done; exit 1' _ "$fqdn" "$addr"; then
+  echo "TLS certificate verified. Test access from your trusted LAN."
+else
+  echo "HTTPS not verified. Caddy retries ACME automatically. Inspect: pct exec $id -- journalctl -u launchy-caddy -n 60" >&2
+  exit 1
+fi
