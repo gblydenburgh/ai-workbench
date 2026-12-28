@@ -122,10 +122,26 @@ import ipaddress as ip,sys
 a=ip.IPv4Address(sys.argv[1])
 ADDRESS
 if [[ $mode == resume ]]; then
-  guest bash -ec 'grep -q "^VERSION_CODENAME=trixie" /etc/os-release &&
-    test ! -e /opt/launchy && test ! -e /var/lib/launchy-manager &&
-    test ! -e /etc/launchy && test ! -e /var/lib/docker && ! command -v docker' ||
-    { echo "Refusing resume. Expected an unfinished Debian 13 installation before Docker setup." >&2; failed; }
+  guest bash -ec '
+    grep -q "^VERSION_CODENAME=trixie" /etc/os-release || exit 1
+    if [[ ! -e /opt/launchy && ! -e /var/lib/launchy-manager && ! -e /etc/launchy && ! -e /var/lib/docker ]] && ! command -v docker; then
+      exit 0
+    fi
+    # Only recover our staged installer before Launchy has ever been deployed.
+    test -f /var/lib/launchy-manager/compose.yaml
+    test -x /usr/local/sbin/launchy
+    test -f /etc/systemd/system/launchy-caddy.service
+    test -f /opt/launchy/.env
+    grep -q "^JWT_SECRET=." /opt/launchy/.env
+    test ! -e /opt/launchy/.git
+    test ! -e /var/lib/launchy-manager/revision
+    test -d /opt/launchy/data
+    test -z "$(ls -A /opt/launchy/data)"
+    systemctl start docker
+    containers=$(docker ps -aq --filter name=^/launchy$)
+    test -z "$containers"
+    echo "Resuming staged installation. Preserving the existing JWT secret."
+  ' </dev/null || { echo "Refusing resume. Expected an unfinished Debian 13 Launchy CT with no deployed application." >&2; failed; }
   mode=new
 fi
 result=$(trap - ERR; guest bash -se -- "$mode" <<'PREFLIGHT'
@@ -236,9 +252,9 @@ guest bash -se -- "$mode" "$fqdn" "$email" "$addr" <<'GUEST'
 set -euo pipefail
 mode=$1 fqdn=$2 email=$3 addr=$4
 umask 022
-export DEBIAN_FRONTEND=noninteractive
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
-if [[ $mode == new ]]; then
+if [[ $mode == new && ! -f /opt/launchy/.env ]]; then
 install -d -m 0755 /etc/apt/keyrings
 curl -fsSL --retry 4 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 chmod 644 /etc/apt/keyrings/docker.asc
@@ -251,12 +267,24 @@ systemctl enable --now docker
   (umask 077; printf 'JWT_SECRET=%s\n' "$secret" > /opt/launchy/.env)
   unset secret
 fi
+echo "Checking the CT system bus and Docker..."
+systemctl daemon-reload
+if ! systemctl is-active --quiet dbus.service; then
+  systemctl start dbus.socket dbus.service || {
+    journalctl -u dbus.service -n 30 --no-pager >&2
+    exit 1
+  }
+fi
+systemctl is-active dbus.service
+docker info >/dev/null
 chmod 600 /opt/launchy/.env
 install -d -m 700 /etc/launchy /var/lib/launchy-manager/backups
 id launchy-caddy >/dev/null 2>&1 || useradd -r -d /var/lib/launchy-caddy -s /usr/sbin/nologin launchy-caddy
 install -d -o launchy-caddy -g launchy-caddy -m 700 /var/lib/launchy-caddy
 bin=/usr/local/bin/launchy-caddy
-if ! (curl -fsSL --retry 2 --max-time 180 'https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddy-dns%2Fcloudns' -o "$bin" &&
+if [[ -x $bin ]] && "$bin" list-modules | grep -Fx dns.providers.cloudns; then
+  echo "Reusing installed Caddy with ClouDNS."
+elif ! (curl -fsSL --retry 2 --max-time 180 'https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddy-dns%2Fcloudns' -o "$bin" &&
       chmod 755 "$bin" && "$bin" list-modules | grep -Fx dns.providers.cloudns); then
   echo "Building the ClouDNS module with the official Caddy builder..."
   tmp=$(mktemp -d)
@@ -311,6 +339,7 @@ User=launchy-caddy
 Group=launchy-caddy
 Environment=HOME=/var/lib/launchy-caddy
 EnvironmentFile=/etc/launchy/dns.env
+ExecStartPre=/usr/local/bin/launchy-caddy validate --config /var/lib/launchy-caddy/Caddyfile --adapter caddyfile
 ExecStart=/usr/local/bin/launchy-caddy run --config /var/lib/launchy-caddy/Caddyfile --adapter caddyfile
 Restart=on-failure
 RestartSec=10
@@ -551,8 +580,7 @@ GUEST
 unset token
 guest bash -se -- "$mode" <<'FINISH'
 set -euo pipefail
-systemd-run --quiet --pipe --wait --collect -p User=launchy-caddy -p EnvironmentFile=/etc/launchy/dns.env \
-  /usr/local/bin/launchy-caddy validate --config /var/lib/launchy-caddy/Caddyfile --adapter caddyfile </dev/null
+echo "Deploying Launchy..."
 /usr/local/sbin/launchy _install </dev/null
 if [[ $1 == new ]]; then
   umask 077
@@ -563,7 +591,10 @@ if [[ $1 == new ]]; then
     if (db.prepare("UPDATE users SET password=? WHERE username=?").run(hash,"admin").changes !== 1) process.exit(1);
   ' </root/launchy-initial-password
 fi
-systemctl enable --now launchy-check.timer launchy-caddy.service
+if ! systemctl enable --now launchy-check.timer launchy-caddy.service; then
+  journalctl -u launchy-caddy.service -n 25 --no-pager >&2
+  exit 1
+fi
 systemctl start --no-block launchy-check.service
 FINISH
 if [[ $mode == new ]]; then pct set "$id" --onboot 1; fi

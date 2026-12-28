@@ -68,7 +68,7 @@ For ACME failures check the API ID type, zone permissions, outbound IP restricti
 
 [ClouDNS module](https://github.com/caddy-dns/cloudns) · [Caddy HTTPS](https://caddyserver.com/docs/automatic-https) · [Launchy](https://github.com/Progerance/launchy)
 
-## Resume after DNS failure before APT
+## Resume an interrupted installation
 
 If a new installation stopped before Docker setup with “Temporary failure resolving”, reuse the stopped CT on its PVE node. For example, for CT 110 run:
 
@@ -82,7 +82,7 @@ For fresh and resumed installations, if the host test passes but the CT fails DN
 
 The installer then sets any specified CT nameserver before boot, checks for a default route and checks both Debian repository hosts as the _apt user and runs an IPv4 APT update before asking for ClouDNS credentials. To supply the resolver noninteractively, set LAN_DNS to its IPv4 address. Leaving it blank keeps the current resolver settings. This does not change the PVE node's DNS.
 
-If the check fails, inspect the displayed routes and resolv.conf. Confirm pfSense DNS Resolver listens on the CT network, permits the subnet and allows UDP and TCP 53. Check DHCP gateway and VLAN configuration if the default route is missing. Resume only supports an unfinished stopped Debian 13 CT named launchy before Docker or application setup. It does not delete or recreate the disk. Use --upgrade only for the original running installation.
+If the check fails, inspect the displayed routes and resolv.conf. Confirm pfSense DNS Resolver listens on the CT network, permits the subnet and allows UDP and TCP 53. Check DHCP gateway and VLAN configuration if the default route is missing. Resume supports a stopped Debian 13 CT named launchy before Docker setup or after the installer staged Docker, Caddy and the management files but before application deployment. For a system bus connection failure at that stage, rerun with --resume and the existing CT ID. Re-enter the requested settings and ClouDNS credentials. The installer preserves the JWT secret, checks D-Bus and Docker, and reuses the ClouDNS binary. It rejects a staged recovery if application data, a Launchy container or a managed revision already exists. It does not delete or recreate the disk. Use --upgrade only for the original running installation.
 
 On failure the installer prints the CT route, resolver settings, and DNS results for root and _apt. A root-only success suggests checking resolver permissions. For new and resumed installs the script restores mode 0644 only on an unreadable, root-owned regular /etc/resolv.conf. It does not change a resolver symlink or disable the APT sandbox.
 
