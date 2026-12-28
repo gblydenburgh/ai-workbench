@@ -154,6 +154,12 @@ diagnose() {
   done
 }
 echo 'Checking DNS access inside the CT as _apt ...'
+# Earlier installs could leave the guest's /etc inaccessible to non-root users.
+# Repair only the directory itself on an unfinished Launchy CT.
+if [[ $1 == new && -d /etc && ! -L /etc && $(stat -c '%u:%g:%a' /etc) == 0:0:700 ]]; then
+  echo 'Restoring CT /etc directory permissions from 0700 to 0755 (non-recursive).'
+  chmod 0755 /etc
+fi
 for dir in / /etc; do
   if ! runuser -u _apt -- test -x "$dir"; then
     echo "The _apt account cannot traverse $dir. Check the CT directory permissions." >&2
