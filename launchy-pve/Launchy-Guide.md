@@ -67,3 +67,15 @@ df -h /
 For ACME failures check the API ID type, zone permissions, outbound IP restrictions, public DNS propagation and CAA. After editing /etc/launchy/dns.env run systemctl restart launchy-caddy. Caddy retries issuance. Do not rerun a fresh installation to fix certificate errors. If migration fails, inspect the CT and restore the pre-migration PVE backup if needed.
 
 [ClouDNS module](https://github.com/caddy-dns/cloudns) · [Caddy HTTPS](https://caddyserver.com/docs/automatic-https) · [Launchy](https://github.com/Progerance/launchy)
+
+## Resume after DNS failure before APT
+
+If a new installation stopped before Docker setup with “Temporary failure resolving”, reuse the stopped CT on its PVE node. For example, for CT 110 run:
+
+```bash
+bash launchy-pve.sh --resume 110
+```
+
+Confirm the ID and enter the LAN DNS resolver available to this VLAN, usually the pfSense interface address. The installer sets the CT nameserver before boot, checks for a default route and resolves both Debian repository hosts before asking for ClouDNS credentials. To supply the resolver noninteractively, set LAN_DNS to its private IPv4 address. Leaving it blank keeps the current resolver settings. This does not change the PVE node's DNS.
+
+If the check fails, inspect the displayed routes and resolv.conf. Confirm pfSense DNS Resolver listens on the CT network, permits the subnet and allows UDP and TCP 53. Check DHCP gateway and VLAN configuration if the default route is missing. Resume only supports an unfinished stopped Debian 13 CT named launchy before Docker or application setup. It does not delete or recreate the disk. Use --upgrade only for the original running installation.

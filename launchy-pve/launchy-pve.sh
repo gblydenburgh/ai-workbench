@@ -1,5 +1,5 @@
 #!/usr/bin/env bash
-# Run interactively on the PVE node: bash launchy-pve.sh [--upgrade CTID]
+# Run interactively on the PVE node: bash launchy-pve.sh [--upgrade CTID | --resume CTID]
 # Fresh installs support CTID, STORAGE, TEMPLATE_STORAGE and BRIDGE overrides.
 set -Eeuo pipefail
 umask 077
@@ -8,8 +8,8 @@ die() { echo "Launchy: $*" >&2; exit 1; }
 for tool in pct pveam pvesh pvesm ip python3; do command -v "$tool" >/dev/null || die "Missing $tool. Run on the PVE host."; done
 mode=new
 if (( $# )); then
-  [[ $# == 2 && $1 == --upgrade && $2 =~ ^[1-9][0-9]{2,8}$ ]] || die "Usage: bash launchy-pve.sh [--upgrade CTID]"
-  mode=upgrade
+  [[ $# == 2 && ( $1 == --upgrade || $1 == --resume ) && $2 =~ ^[1-9][0-9]{2,8}$ ]] || die "Usage: bash launchy-pve.sh [--upgrade CTID | --resume CTID]"
+  mode=${1#--}
   id=$2
 fi
 guest() { pct exec "$id" -- "$@"; }
@@ -18,28 +18,26 @@ if [[ $mode == upgrade ]]; then
   read -rp "Back up CT $id first. Type its ID to migrate it in place: " confirm
   [[ $confirm == "$id" ]] || die "Cancelled"
 fi
-read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
-read -rp 'Trusted IPv4 LAN CIDR(s), space separated: ' networks
-read -rp 'ACME email: ' email
-read -rp 'ClouDNS API user ID, or sub:12345 for a sub-user: ' authid
-key=CLOUDNS_AUTH_ID
-if [[ $authid == sub:* ]]; then key=CLOUDNS_SUB_AUTH_ID; authid=${authid#sub:}; fi
-[[ $authid =~ ^[0-9]+$ ]] || die "Expected a numeric ClouDNS API ID"
-python3 - "$fqdn" "$networks" "$email" <<'VALIDATE'
-import ipaddress as ip,re,sys
-host,nets,email=sys.argv[1:]
-labels=host.split('.')
-if len(host)>253 or len(labels)<2 or not all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in labels):
-    sys.exit('Use a lowercase DNS hostname')
-if not re.fullmatch(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}',email):
-    sys.exit('Invalid email')
-private=list(map(ip.ip_network,['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']))
-if not re.fullmatch(r'[0-9./ ]+',nets) or not nets.split() or not all(any(ip.IPv4Network(n).subnet_of(p) for p in private) for n in nets.split()):
-    sys.exit('Only RFC1918 IPv4 networks are accepted')
-VALIDATE
-IFS= read -rsp 'ClouDNS API password (hidden): ' token
-echo
-[[ -n $token ]] || die "Missing API password"
+if [[ $mode == resume ]]; then
+  config=$(pct config "$id")
+  grep -qx 'hostname: launchy' <<<"$config" && grep -qx 'unprivileged: 1' <<<"$config" &&
+    grep -qx 'ostype: debian' <<<"$config" && [[ $(pct status "$id") == 'status: stopped' ]] ||
+    die "Resume requires a stopped unprivileged Debian CT named launchy."
+  read -rp "Confirm unfinished Launchy installation by typing CT ID $id: " confirm
+  [[ $confirm == "$id" ]] || die "Cancelled"
+fi
+dns=${LAN_DNS:-}
+if [[ $mode != upgrade && -z $dns ]]; then
+  read -rp 'LAN DNS resolver IPv4 (pfSense LAN IP, blank to inherit): ' dns
+fi
+if [[ -n $dns && $mode != upgrade ]]; then
+  python3 - "$dns" <<'DNS'
+import ipaddress as ip,sys
+addr=ip.IPv4Address(sys.argv[1])
+if not any(addr in ip.ip_network(n) for n in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']):
+    sys.exit('Use a private IPv4 LAN resolver')
+DNS
+fi
 if [[ $mode == new ]]; then
 id=${CTID:-$(pvesh get /cluster/nextid)}
 bridge=${BRIDGE:-vmbr0}
@@ -68,8 +66,11 @@ fi
 pct create "$id" "$volume" --hostname launchy --rootfs "$disk:12" \
   --cores 1 --memory 1024 --swap 512 --unprivileged 1 --features nesting=1,keyctl=1 \
   --net0 "name=eth0,bridge=$bridge,ip=dhcp,type=veth" --onboot 0
+fi
+if [[ $mode != upgrade ]]; then
+if [[ -n $dns ]]; then pct set "$id" --nameserver "$dns"; fi
 failed() {
-  echo "Installation failed. Stopping new CT $id and retaining it for inspection. Check pct status $id." >&2
+  echo "Installation failed. Stopping CT $id and retaining it for inspection. Check pct status $id." >&2
   pct stop "$id" || true
   exit 1
 }
@@ -89,6 +90,51 @@ a=ip.IPv4Address(sys.argv[1])
 if not any(a in ip.ip_network(n) for n in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']):
     sys.exit('eth0 requires a private IPv4 address')
 ADDRESS
+if [[ $mode == resume ]]; then
+  guest bash -ec 'grep -q "^VERSION_CODENAME=trixie" /etc/os-release &&
+    test ! -e /opt/launchy && test ! -e /var/lib/launchy-manager &&
+    test ! -e /etc/launchy && test ! -e /var/lib/docker && ! command -v docker' ||
+    { echo "Refusing resume. Expected an unfinished Debian 13 installation before Docker setup." >&2; failed; }
+  mode=new
+fi
+guest bash -se <<'PREFLIGHT'
+set -eu
+for attempt in {1..6}; do
+  if ip -4 route show default | grep -q '^default' &&
+     timeout 5 getent ahostsv4 deb.debian.org >/dev/null &&
+     timeout 5 getent ahostsv4 security.debian.org >/dev/null; then
+    echo 'Default route and Debian DNS lookups verified.'
+    exit 0
+  fi
+  sleep 2
+done
+echo 'Network check failed before APT. Check DHCP gateway, LAN resolver and DNS firewall rules (UDP/TCP 53).' >&2
+ip -4 route >&2
+cat /etc/resolv.conf >&2
+exit 1
+PREFLIGHT
+read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
+read -rp 'Trusted IPv4 LAN CIDR(s), space separated: ' networks
+read -rp 'ACME email: ' email
+read -rp 'ClouDNS API user ID, or sub:12345 for a sub-user: ' authid
+key=CLOUDNS_AUTH_ID
+if [[ $authid == sub:* ]]; then key=CLOUDNS_SUB_AUTH_ID; authid=${authid#sub:}; fi
+[[ $authid =~ ^[0-9]+$ ]] || die "Expected a numeric ClouDNS API ID"
+python3 - "$fqdn" "$networks" "$email" <<'VALIDATE'
+import ipaddress as ip,re,sys
+host,nets,email=sys.argv[1:]
+labels=host.split('.')
+if len(host)>253 or len(labels)<2 or not all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in labels):
+    sys.exit('Use a lowercase DNS hostname')
+if not re.fullmatch(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}',email):
+    sys.exit('Invalid email')
+private=list(map(ip.ip_network,['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']))
+if not re.fullmatch(r'[0-9./ ]+',nets) or not nets.split() or not all(any(ip.IPv4Network(n).subnet_of(p) for p in private) for n in nets.split()):
+    sys.exit('Only RFC1918 IPv4 networks are accepted')
+VALIDATE
+IFS= read -rsp 'ClouDNS API password (hidden): ' token
+echo
+[[ -n $token ]] || die "Missing API password"
 guest bash -se -- "$mode" "$fqdn" "$networks" "$email" "$addr" <<'GUEST'
 set -euo pipefail
 mode=$1 fqdn=$2 networks=$3 email=$4 addr=$5
