@@ -26,27 +26,50 @@ if [[ $mode == resume ]]; then
   read -rp "Confirm unfinished Launchy installation by typing CT ID $id: " confirm
   [[ $confirm == "$id" ]] || die "Cancelled"
 fi
-dns=${LAN_DNS:-}
-if [[ $mode != upgrade && -z $dns ]]; then
-  read -rp 'DNS resolver IPv4 (pfSense LAN IP, blank to inherit): ' dns
-fi
-if [[ -n $dns && $mode != upgrade ]]; then
-  python3 - "$dns" <<'DNS'
-import ipaddress as ip,sys
-addr=ip.IPv4Address(sys.argv[1])
+test_resolver() {
+  local host answer ipv4
+  python3 - "$dns" <<'DNS' || return 1
+import ipaddress,sys
+try: ipaddress.IPv4Address(sys.argv[1])
+except ValueError: sys.exit('Enter a valid IPv4 address.')
 DNS
   command -v dig >/dev/null || die "Install bind9-dnsutils on the PVE node to test a specific resolver."
   for host in deb.debian.org security.debian.org; do
     echo "Testing DNS from the PVE node: $host via $dns ..."
-    answer=$(dig -r "@$dns" "$host." A +time=3 +tries=2 +noall +answer) ||
-      die "DNS query to $dns failed for $host. Check resolver access from the PVE node."
+    if ! answer=$(dig -r "@$dns" "$host." A +time=3 +tries=2 +noall +answer); then
+      echo "DNS query to $dns failed for $host." >&2
+      return 1
+    fi
     ipv4=$(awk '$4=="A" {print $5; exit}' <<<"$answer")
-    [[ -n $ipv4 ]] || die "Resolver $dns returned no IPv4 address for $host. Check the resolver and its DNS policy."
+    if [[ -z $ipv4 ]]; then
+      echo "Resolver $dns returned no IPv4 address for $host." >&2
+      return 1
+    fi
     echo "DNS OK: $host -> $ipv4"
   done
-elif [[ $mode != upgrade ]]; then
-  echo "No resolver specified. Testing inherited DNS inside the CT after startup."
-fi
+}
+choose_resolver() {
+  local prompt='DNS resolver IPv4 (blank to inherit, q to quit): '
+  local retry='Enter another DNS server IPv4 (q to quit): '
+  if [[ $1 == retry ]]; then prompt=$retry; dns=''; fi
+  while true; do
+    if [[ -z $dns ]]; then
+      read -rp "$prompt" dns || { echo 'Input closed. Exiting.' >&2; exit 1; }
+    fi
+    case ${dns,,} in
+      q|quit|exit) echo 'Cancelled DNS setup.'; exit 0 ;;
+      '') if [[ $prompt != "$retry" ]]; then
+            echo "Testing inherited DNS inside the CT after startup."
+            return 0
+          fi ;;
+      *) if test_resolver; then return 0; fi ;;
+    esac
+    dns=''
+    prompt=$retry
+  done
+}
+dns=${LAN_DNS:-}
+if [[ $mode != upgrade ]]; then choose_resolver initial; fi
 if [[ $mode == new ]]; then
 id=${CTID:-$(pvesh get /cluster/nextid)}
 bridge=${BRIDGE:-vmbr0}
@@ -88,6 +111,7 @@ pct start "$id"
 else
   trap 'echo "Migration interrupted. Inspect CT $id before retrying. Keep the PVE backup." >&2' ERR
 fi
+while true; do
 for i in {1..60}; do
   addr=$(guest ip -4 -o addr show dev eth0 scope global | awk 'NR==1 {split($4,x,"/");print x[1]}') || addr=''
   [[ -n $addr ]] && break
@@ -104,8 +128,9 @@ if [[ $mode == resume ]]; then
     { echo "Refusing resume. Expected an unfinished Debian 13 installation before Docker setup." >&2; failed; }
   mode=new
 fi
-guest bash -se -- "$mode" <<'PREFLIGHT'
+result=$(trap - ERR; guest bash -se -- "$mode" <<'PREFLIGHT'
 set -euo pipefail
+exec 3>&1 1>&2
 umask 022
 diagnose() {
   echo 'CT networking at failure:' >&2
@@ -146,7 +171,7 @@ if ! runuser -u _apt -- test -r /etc/resolv.conf; then
   exit 1
 fi
 ready=no
-for attempt in {1..5}; do
+for attempt in {1..2}; do
   if ip -4 route show default | grep -q '^default' &&
      timeout 8 runuser -u _apt -- getent ahostsv4 deb.debian.org >/dev/null &&
      timeout 8 runuser -u _apt -- getent ahostsv4 security.debian.org >/dev/null; then
@@ -155,16 +180,34 @@ for attempt in {1..5}; do
   fi
   sleep 2
 done
-if [[ $ready != yes ]]; then
+dns_failure() {
   diagnose
+  if [[ $1 == new ]] && ip -4 route show default | grep -q '^default'; then
+    echo RETRY_DNS >&3
+    exit 0
+  fi
   exit 1
-fi
-if ! apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 update --error-on=any </dev/null; then
+}
+if [[ $ready != yes ]]; then dns_failure "$1"; fi
+log=$(mktemp)
+trap 'rm -f "$log"' EXIT
+if ! LC_ALL=C apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 update --error-on=any </dev/null 2>&1 | tee "$log"; then
+  if grep -Eq 'Temporary failure resolving|Could not resolve' "$log"; then dns_failure "$1"; fi
   diagnose
   exit 1
 fi
 echo 'Debian repository access verified by APT.'
 PREFLIGHT
+)
+if [[ $result != *RETRY_DNS* ]]; then break; fi
+echo "CT $id DNS lookup failed. Stopping the CT before retrying. You can resume it with --resume $id."
+pct stop "$id"
+trap - ERR INT TERM
+choose_resolver retry
+pct set "$id" --nameserver "$dns"
+trap failed ERR INT TERM
+pct start "$id"
+done
 read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
 read -rp 'ACME email: ' email
 read -rp 'ClouDNS API user ID, or sub:12345 for a sub-user: ' authid
