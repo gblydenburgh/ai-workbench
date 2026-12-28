@@ -35,6 +35,17 @@ if [[ -n $dns && $mode != upgrade ]]; then
 import ipaddress as ip,sys
 addr=ip.IPv4Address(sys.argv[1])
 DNS
+  command -v dig >/dev/null || die "Install bind9-dnsutils on the PVE node to test a specific resolver."
+  for host in deb.debian.org security.debian.org; do
+    echo "Testing DNS from the PVE node: $host via $dns ..."
+    answer=$(dig -r "@$dns" "$host." A +time=3 +tries=2 +noall +answer) ||
+      die "DNS query to $dns failed for $host. Check resolver access from the PVE node."
+    ipv4=$(awk '$4=="A" {print $5; exit}' <<<"$answer")
+    [[ -n $ipv4 ]] || die "Resolver $dns returned no IPv4 address for $host. Check the resolver and its DNS policy."
+    echo "DNS OK: $host -> $ipv4"
+  done
+elif [[ $mode != upgrade ]]; then
+  echo "No resolver specified. Testing inherited DNS inside the CT after startup."
 fi
 if [[ $mode == new ]]; then
 id=${CTID:-$(pvesh get /cluster/nextid)}
@@ -99,7 +110,12 @@ umask 022
 diagnose() {
   echo 'CT networking at failure:' >&2
   ip -4 route >&2
-  ls -ld /etc/resolv.conf >&2
+  ls -ld / /etc /etc/resolv.conf /etc/nsswitch.conf /etc/hosts >&2 || :
+  for file in /etc/resolv.conf /etc/nsswitch.conf /etc/hosts; do
+    if ! runuser -u _apt -- test -r "$file"; then
+      echo "_apt cannot read $file" >&2
+    fi
+  done
   stat -Lc 'Resolver target: %a %U:%G' /etc/resolv.conf >&2 || :
   cat /etc/resolv.conf >&2 || :
   for host in deb.debian.org security.debian.org; do
@@ -112,10 +128,22 @@ diagnose() {
     done
   done
 }
+echo 'Checking DNS access inside the CT as _apt ...'
+for dir in / /etc; do
+  if ! runuser -u _apt -- test -x "$dir"; then
+    echo "The _apt account cannot traverse $dir. Check the CT directory permissions." >&2
+    diagnose
+    exit 1
+  fi
+done
 if [[ $1 == new && -f /etc/resolv.conf && ! -L /etc/resolv.conf && -O /etc/resolv.conf ]] &&
    ! runuser -u _apt -- test -r /etc/resolv.conf; then
   echo 'Restoring read access to the CT resolver file for _apt.'
   chmod 0644 /etc/resolv.conf
+fi
+if ! runuser -u _apt -- test -r /etc/resolv.conf; then
+  diagnose
+  exit 1
 fi
 ready=no
 for attempt in {1..5}; do
