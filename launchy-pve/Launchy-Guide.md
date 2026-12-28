@@ -19,7 +19,7 @@ bash launchy-pve.sh --upgrade 123
 bash launchy-pve.sh
 ```
 
-Reserve the reported address in DHCP. In pfSense DNS Resolver add a host override pointing the chosen name to this address. Caddy binds that specific IP. If it changes, edit /var/lib/launchy-caddy/Caddyfile and restart launchy-caddy. Use HTTPS explicitly. New installations store a random admin password in /root/launchy-initial-password inside the CT. Change it and remove the file. The old Compose file in a migrated checkout is obsolete. Do not run docker compose from /opt/launchy.
+Reserve the reported address in DHCP. In pfSense DNS Resolver add a host override pointing the chosen name to this address. Caddy listens on all CT IPv4 interfaces. If the address changes, update the DNS override. Docker remains bound to 127.0.0.1:3080. Use HTTPS explicitly. New installations store a random admin password in /root/launchy-initial-password inside the CT. Change it and remove the file. The old Compose file in a migrated checkout is obsolete. Do not run docker compose from /opt/launchy.
 
 ## Verify from a workstation
 
@@ -87,3 +87,16 @@ If the check fails, inspect the displayed routes and resolv.conf. Confirm pfSens
 On failure the installer prints the CT route, resolver settings, and DNS results for root and _apt. A root-only success suggests checking resolver permissions. For new and resumed installs the script restores mode 0644 only on an unreadable, root-owned regular /etc/resolv.conf. It does not change a resolver symlink or disable the APT sandbox.
 
 If root resolves names but _apt cannot traverse /etc, check the directory mode in the diagnostics. For new or resumed installations the installer repairs a non-symlink CT /etc owned by root:root with mode 0700 to 0755, then checks traversal as _apt. The repair is non-recursive and leaves the PVE host and existing application upgrades untouched.
+
+## Repair a stale Caddy address
+
+If the service journal says “cannot assign requested address” for an old DHCP address, run these commands as root inside the CT. They replace only an IPv4 bind line in the installer-generated configuration. Systemd validates the file on restart.
+
+```bash
+ip -4 -br addr show dev eth0
+sed -Ei.bak 's/^[[:space:]]*bind [0-9.]+$/    bind 0.0.0.0/' /var/lib/launchy-caddy/Caddyfile
+systemctl restart launchy-caddy
+ss -lntp 'sport = :443'
+```
+
+Check the DNS override against the current eth0 address. The .bak file retains the previous configuration. No reinstall is needed.

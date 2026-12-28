@@ -248,9 +248,9 @@ VALIDATE
 IFS= read -rsp 'ClouDNS API password (hidden): ' token
 echo
 [[ -n $token ]] || die "Missing API password"
-guest bash -se -- "$mode" "$fqdn" "$email" "$addr" <<'GUEST'
+guest bash -se -- "$mode" "$fqdn" "$email" <<'GUEST'
 set -euo pipefail
-mode=$1 fqdn=$2 email=$3 addr=$4
+mode=$1 fqdn=$2 email=$3
 umask 022
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
@@ -317,7 +317,7 @@ cat >/var/lib/launchy-caddy/Caddyfile <<CADDY
     acme_ca https://acme-v02.api.letsencrypt.org/directory
 }
 $fqdn {
-    bind $addr
+    bind 0.0.0.0
     tls {
         dns cloudns
         resolvers 1.1.1.1 9.9.9.9
