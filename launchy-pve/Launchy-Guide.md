@@ -76,6 +76,8 @@ If a new installation stopped before Docker setup with “Temporary failure reso
 bash launchy-pve.sh --resume 110
 ```
 
-Confirm the ID and enter the LAN DNS resolver available to this VLAN, usually the pfSense interface address. The installer sets the CT nameserver before boot, checks for a default route and resolves both Debian repository hosts before asking for ClouDNS credentials. To supply the resolver noninteractively, set LAN_DNS to its IPv4 address. Leaving it blank keeps the current resolver settings. This does not change the PVE node's DNS.
+Confirm the ID and enter the LAN DNS resolver available to this VLAN, usually the pfSense interface address. The installer sets the CT nameserver before boot, checks for a default route and checks both Debian repository hosts as the _apt user and runs an IPv4 APT update before asking for ClouDNS credentials. To supply the resolver noninteractively, set LAN_DNS to its IPv4 address. Leaving it blank keeps the current resolver settings. This does not change the PVE node's DNS.
 
 If the check fails, inspect the displayed routes and resolv.conf. Confirm pfSense DNS Resolver listens on the CT network, permits the subnet and allows UDP and TCP 53. Check DHCP gateway and VLAN configuration if the default route is missing. Resume only supports an unfinished stopped Debian 13 CT named launchy before Docker or application setup. It does not delete or recreate the disk. Use --upgrade only for the original running installation.
+
+On failure the installer prints the CT route, resolver settings, and DNS results for root and _apt. A root-only success suggests checking resolver permissions. For new and resumed installs the script restores mode 0644 only on an unreadable, root-owned regular /etc/resolv.conf. It does not change a resolver symlink or disable the APT sandbox.

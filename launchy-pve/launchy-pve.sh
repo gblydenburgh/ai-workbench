@@ -2,7 +2,7 @@
 # Run interactively on the PVE node: bash launchy-pve.sh [--upgrade CTID | --resume CTID]
 # Fresh installs support CTID, STORAGE, TEMPLATE_STORAGE and BRIDGE overrides.
 set -Eeuo pipefail
-umask 077
+umask 022
 die() { echo "Launchy: $*" >&2; exit 1; }
 [[ $EUID == 0 && $(uname -m) == x86_64 ]] || die "Requires amd64 and root."
 for tool in pct pveam pvesh pvesm ip python3; do command -v "$tool" >/dev/null || die "Missing $tool. Run on the PVE host."; done
@@ -93,21 +93,49 @@ if [[ $mode == resume ]]; then
     { echo "Refusing resume. Expected an unfinished Debian 13 installation before Docker setup." >&2; failed; }
   mode=new
 fi
-guest bash -se <<'PREFLIGHT'
-set -eu
-for attempt in {1..6}; do
+guest bash -se -- "$mode" <<'PREFLIGHT'
+set -euo pipefail
+umask 022
+diagnose() {
+  echo 'CT networking at failure:' >&2
+  ip -4 route >&2
+  ls -ld /etc/resolv.conf >&2
+  stat -Lc 'Resolver target: %a %U:%G' /etc/resolv.conf >&2 || :
+  cat /etc/resolv.conf >&2 || :
+  for host in deb.debian.org security.debian.org; do
+    for account in root _apt; do
+      if timeout 8 runuser -u "$account" -- getent ahostsv4 "$host" >/dev/null; then
+        echo "$account lookup $host OK" >&2
+      else
+        echo "$account lookup $host FAILED" >&2
+      fi
+    done
+  done
+}
+if [[ $1 == new && -f /etc/resolv.conf && ! -L /etc/resolv.conf && -O /etc/resolv.conf ]] &&
+   ! runuser -u _apt -- test -r /etc/resolv.conf; then
+  echo 'Restoring read access to the CT resolver file for _apt.'
+  chmod 0644 /etc/resolv.conf
+fi
+ready=no
+for attempt in {1..5}; do
   if ip -4 route show default | grep -q '^default' &&
-     timeout 5 getent ahostsv4 deb.debian.org >/dev/null &&
-     timeout 5 getent ahostsv4 security.debian.org >/dev/null; then
-    echo 'Default route and Debian DNS lookups verified.'
-    exit 0
+     timeout 8 runuser -u _apt -- getent ahostsv4 deb.debian.org >/dev/null &&
+     timeout 8 runuser -u _apt -- getent ahostsv4 security.debian.org >/dev/null; then
+    ready=yes
+    break
   fi
   sleep 2
 done
-echo 'Network check failed before APT. Check DHCP gateway, LAN resolver and DNS firewall rules (UDP/TCP 53).' >&2
-ip -4 route >&2
-cat /etc/resolv.conf >&2
-exit 1
+if [[ $ready != yes ]]; then
+  diagnose
+  exit 1
+fi
+if ! apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=2 update --error-on=any </dev/null; then
+  diagnose
+  exit 1
+fi
+echo 'Debian repository access verified by APT.'
 PREFLIGHT
 read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
 read -rp 'ACME email: ' email
@@ -130,16 +158,16 @@ echo
 guest bash -se -- "$mode" "$fqdn" "$email" "$addr" <<'GUEST'
 set -euo pipefail
 mode=$1 fqdn=$2 email=$3 addr=$4
+umask 022
 export DEBIAN_FRONTEND=noninteractive
-apt-get -o Acquire::Retries=5 update --error-on=any
-apt-get -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
+apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
 if [[ $mode == new ]]; then
 install -d -m 0755 /etc/apt/keyrings
 curl -fsSL --retry 4 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 chmod 644 /etc/apt/keyrings/docker.asc
 echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian trixie stable' > /etc/apt/sources.list.d/docker.list
-apt-get -o Acquire::Retries=5 update --error-on=any
-apt-get -o Acquire::Retries=5 install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
+apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update --error-on=any
+apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 systemctl enable --now docker
   mkdir -p /opt/launchy/data
   secret=$(openssl rand -hex 48)
