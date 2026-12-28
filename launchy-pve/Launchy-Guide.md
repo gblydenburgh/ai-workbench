@@ -6,7 +6,7 @@ Run the script interactively as root on an updated amd64 PVE node with quorum. N
 
 1. Choose a lowercase hostname in a public zone you control at ClouDNS, such as start.example.com. Let's Encrypt certificates appear in public certificate transparency logs. No public A or AAAA record is required.
 2. In ClouDNS API & Resellers, create a dedicated API credential with zone access limited to the needed zone. Restrict its source IP to your outbound public address if stable. Enter an API user ID such as 12345 or sub:12345 for an API sub-user, then the API password. The password is hidden and stored in /etc/launchy/dns.env inside the CT. Protect PVE backups accordingly.
-3. Enter allowed IPv4 source networks such as 192.168.10.0/24 or multiple space-separated RFC1918 networks. Use the smallest relevant ranges. Permit LAN TCP 443 to the CT. Do not add WAN forwarding, HAProxy or public tunnels. Allow outbound HTTPS, DNS and access to public DNS resolvers 1.1.1.1 and 9.9.9.9 for validation.
+3. Configure access to TCP 443 in your firewall. Caddy accepts requests from any client that can reach the CT. Allow outbound HTTPS, DNS and access to public DNS resolvers 1.1.1.1 and 9.9.9.9 for validation.
 4. For migration, take a full PVE backup, check free disk space and confirm the original Launchy container is running. The migration assumes the original unmodified Debian 13 installation and image. It preserves users, JWT secret and data. It does not upgrade the application. Check or change the existing admin password.
 
 ## Install or migrate
@@ -21,9 +21,9 @@ bash launchy-pve.sh
 
 Reserve the reported address in DHCP. In pfSense DNS Resolver add a host override pointing the chosen name to this address. Caddy binds that specific IP. If it changes, edit /var/lib/launchy-caddy/Caddyfile and restart launchy-caddy. Use HTTPS explicitly. New installations store a random admin password in /root/launchy-initial-password inside the CT. Change it and remove the file. The old Compose file in a migrated checkout is obsolete. Do not run docker compose from /opt/launchy.
 
-## Verify from an allowed workstation
+## Verify from a workstation
 
-Replace the sample host and IP. Expect a valid certificate, a working dashboard, HTTP 403 for the registration endpoint and no direct connection on port 3080. A client outside the trusted ranges should receive 403 or a network denial.
+Replace the sample host and IP. Expect a valid certificate, a working dashboard, HTTP 403 for the registration endpoint and no direct connection on port 3080.
 
 ```bash
 curl -I https://start.example.com/
@@ -31,7 +31,7 @@ curl -i https://start.example.com/api/auth/register
 curl --connect-timeout 3 http://192.168.10.45:3080/
 ```
 
-The registration block is at Caddy. Processes inside the dedicated LXC can still reach the registration API directly. Anonymous shared pages are also restricted to the LAN.
+The registration block is at Caddy. Processes inside the dedicated LXC can still reach the registration API directly. Anyone who can reach the server can view anonymous shared pages.
 
 ## Inside the LXC
 
@@ -76,6 +76,6 @@ If a new installation stopped before Docker setup with “Temporary failure reso
 bash launchy-pve.sh --resume 110
 ```
 
-Confirm the ID and enter the LAN DNS resolver available to this VLAN, usually the pfSense interface address. The installer sets the CT nameserver before boot, checks for a default route and resolves both Debian repository hosts before asking for ClouDNS credentials. To supply the resolver noninteractively, set LAN_DNS to its private IPv4 address. Leaving it blank keeps the current resolver settings. This does not change the PVE node's DNS.
+Confirm the ID and enter the LAN DNS resolver available to this VLAN, usually the pfSense interface address. The installer sets the CT nameserver before boot, checks for a default route and resolves both Debian repository hosts before asking for ClouDNS credentials. To supply the resolver noninteractively, set LAN_DNS to its IPv4 address. Leaving it blank keeps the current resolver settings. This does not change the PVE node's DNS.
 
 If the check fails, inspect the displayed routes and resolv.conf. Confirm pfSense DNS Resolver listens on the CT network, permits the subnet and allows UDP and TCP 53. Check DHCP gateway and VLAN configuration if the default route is missing. Resume only supports an unfinished stopped Debian 13 CT named launchy before Docker or application setup. It does not delete or recreate the disk. Use --upgrade only for the original running installation.

@@ -28,14 +28,12 @@ if [[ $mode == resume ]]; then
 fi
 dns=${LAN_DNS:-}
 if [[ $mode != upgrade && -z $dns ]]; then
-  read -rp 'LAN DNS resolver IPv4 (pfSense LAN IP, blank to inherit): ' dns
+  read -rp 'DNS resolver IPv4 (pfSense LAN IP, blank to inherit): ' dns
 fi
 if [[ -n $dns && $mode != upgrade ]]; then
   python3 - "$dns" <<'DNS'
 import ipaddress as ip,sys
 addr=ip.IPv4Address(sys.argv[1])
-if not any(addr in ip.ip_network(n) for n in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']):
-    sys.exit('Use a private IPv4 LAN resolver')
 DNS
 fi
 if [[ $mode == new ]]; then
@@ -87,8 +85,6 @@ done
 python3 - "$addr" <<'ADDRESS'
 import ipaddress as ip,sys
 a=ip.IPv4Address(sys.argv[1])
-if not any(a in ip.ip_network(n) for n in ['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']):
-    sys.exit('eth0 requires a private IPv4 address')
 ADDRESS
 if [[ $mode == resume ]]; then
   guest bash -ec 'grep -q "^VERSION_CODENAME=trixie" /etc/os-release &&
@@ -114,30 +110,26 @@ cat /etc/resolv.conf >&2
 exit 1
 PREFLIGHT
 read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
-read -rp 'Trusted IPv4 LAN CIDR(s), space separated: ' networks
 read -rp 'ACME email: ' email
 read -rp 'ClouDNS API user ID, or sub:12345 for a sub-user: ' authid
 key=CLOUDNS_AUTH_ID
 if [[ $authid == sub:* ]]; then key=CLOUDNS_SUB_AUTH_ID; authid=${authid#sub:}; fi
 [[ $authid =~ ^[0-9]+$ ]] || die "Expected a numeric ClouDNS API ID"
-python3 - "$fqdn" "$networks" "$email" <<'VALIDATE'
-import ipaddress as ip,re,sys
-host,nets,email=sys.argv[1:]
+python3 - "$fqdn" "$email" <<'VALIDATE'
+import re,sys
+host,email=sys.argv[1:]
 labels=host.split('.')
 if len(host)>253 or len(labels)<2 or not all(re.fullmatch('[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?',x) for x in labels):
     sys.exit('Use a lowercase DNS hostname')
 if not re.fullmatch(r'[a-zA-Z0-9_.+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}',email):
     sys.exit('Invalid email')
-private=list(map(ip.ip_network,['10.0.0.0/8','172.16.0.0/12','192.168.0.0/16']))
-if not re.fullmatch(r'[0-9./ ]+',nets) or not nets.split() or not all(any(ip.IPv4Network(n).subnet_of(p) for p in private) for n in nets.split()):
-    sys.exit('Only RFC1918 IPv4 networks are accepted')
 VALIDATE
 IFS= read -rsp 'ClouDNS API password (hidden): ' token
 echo
 [[ -n $token ]] || die "Missing API password"
-guest bash -se -- "$mode" "$fqdn" "$networks" "$email" "$addr" <<'GUEST'
+guest bash -se -- "$mode" "$fqdn" "$email" "$addr" <<'GUEST'
 set -euo pipefail
-mode=$1 fqdn=$2 networks=$3 email=$4 addr=$5
+mode=$1 fqdn=$2 email=$3 addr=$4
 export DEBIAN_FRONTEND=noninteractive
 apt-get -o Acquire::Retries=5 update --error-on=any
 apt-get -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
@@ -197,10 +189,8 @@ $fqdn {
         dns cloudns
         resolvers 1.1.1.1 9.9.9.9
     }
-    @outside not remote_ip $networks
     @signup path_regexp signup (?i)^/+api/+auth/+register/*
     route {
-        respond @outside 403
         respond @signup 403
         reverse_proxy 127.0.0.1:3080
     }
@@ -208,7 +198,7 @@ $fqdn {
 CADDY
 cat >/etc/systemd/system/launchy-caddy.service <<'SERVICE'
 [Unit]
-Description=Launchy LAN HTTPS (Caddy)
+Description=Launchy HTTPS (Caddy)
 After=network-online.target docker.service
 Wants=network-online.target
 [Service]
@@ -474,7 +464,7 @@ FINISH
 if [[ $mode == new ]]; then pct set "$id" --onboot 1; fi
 trap - ERR INT TERM
 echo "CT $id: reserve $addr and set a pfSense host override for $fqdn to $addr."
-echo "Open https://$fqdn from an allowed LAN client. No WAN forwarding."
+echo "Open https://$fqdn. Access is controlled by your firewall."
 if [[ $mode == new ]]; then
   echo "Username admin. Read once with: pct exec $id -- cat /root/launchy-initial-password"
   echo "Change it, then delete /root/launchy-initial-password in the CT."
@@ -482,10 +472,10 @@ fi
 echo "Management: pct exec $id -- launchy status"
 echo "Checking ACME issuance and HTTPS for up to 3 minutes..."
 if guest bash -c 'for i in {1..36}; do
-  if curl --noproxy "*" --resolve "$1:443:$2" -s --max-time 4 -o /dev/null -w "%{http_code}" "https://$1/" | grep -Eq "^(200|30[1278]|403)$"; then exit 0; fi
+  if curl --noproxy "*" --resolve "$1:443:$2" -s --max-time 4 -o /dev/null -w "%{http_code}" "https://$1/" | grep -Eq "^(200|30[1278])$"; then exit 0; fi
   sleep 5
 done; exit 1' _ "$fqdn" "$addr"; then
-  echo "TLS certificate verified. Test access from your trusted LAN."
+  echo "TLS certificate verified. Test access from a client."
 else
   echo "HTTPS not verified. Caddy retries ACME automatically. Inspect: pct exec $id -- journalctl -u launchy-caddy -n 60" >&2
   exit 1
