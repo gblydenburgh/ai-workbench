@@ -134,7 +134,7 @@ volume="$cache:vztmpl/$template"
 if ! pveam list "$cache" | awk -v v="$volume" '$1==v {found=1} END {exit !found}'; then
   pveam download "$cache" "$template"
 fi
-options=(--tags launchy-native)
+options=(--features nesting=1 --tags launchy-native)
 if [[ $backend == docker ]]; then options=(--features nesting=1,keyctl=1 --tags launchy-docker); fi
 pct create "$id" "$volume" --hostname launchy --rootfs "$disk:12" \
   --cores 1 --memory 1024 --swap 512 --unprivileged 1 "${options[@]}" \
