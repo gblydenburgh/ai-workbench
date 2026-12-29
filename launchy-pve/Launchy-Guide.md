@@ -1,6 +1,6 @@
 # Launchy on Proxmox VE
 
-This guide covers [installer c12f023](https://github.com/gblydenburgh/ai-workbench/blob/c12f023e12d70f56fde8978645eff9e73f72ad1c/launchy-pve/launchy-pve.sh). It runs Launchy in Docker inside a Debian 13 LXC. Caddy handles HTTPS and renews certificates through ClouDNS DNS-01. The installer checks for application updates daily. You decide when to deploy them.
+This guide covers [installer cccb2f3](https://github.com/gblydenburgh/ai-workbench/blob/cccb2f3b9e02e930185748481cf85206e2196c80/launchy-pve/launchy-pve.sh). It runs Launchy in Docker inside a Debian 13 LXC. Caddy handles HTTPS and renews certificates through ClouDNS DNS-01. The installer checks for application updates daily. You decide when to deploy them.
 
 ## Choose the right command
 
@@ -21,8 +21,8 @@ Replace `105` with your container ID (CTID). Run installer commands as root on t
 Run this on the PVE node. The URL selects the exact installer reviewed for this guide. The checksum must report `OK` before you run it.
 
 ```bash
-curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/c12f023e12d70f56fde8978645eff9e73f72ad1c/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
-echo 'a0c070d2a745b161fa2ddac4c69696e90d5098c17ab5c4a39bbf42bd49ffd798  launchy-pve.sh' | sha256sum -c - &&
+curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/cccb2f3b9e02e930185748481cf85206e2196c80/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
+echo 'b07078ace45de16298a1321f2797960c23a0a29acbd43aef3c5debe2094af9b1  launchy-pve.sh' | sha256sum -c - &&
 bash -n launchy-pve.sh
 ```
 
@@ -100,6 +100,12 @@ Use a password of at least 12 characters for `launchy user-add`. Enter `RESTORE`
 The daily timer checks main within an hour after midnight, with catch-up after downtime. Results appear in launchy status and the journal. There are no push notifications or automatic application deployments. Review main before updating. Caddy renews certificates automatically. Caddy binary, Docker and OS maintenance are separate manual tasks.
 
 Backups are in /var/lib/launchy-manager/backups. They rely on the matching local Docker image. Avoid image pruning. Restores replace all application data including changes made since the snapshot. Keep independent full CT backups and monitor disk usage. There is no automatic backup deletion. A root-page HTTP check cannot verify every application feature.
+
+## Brave, Chrome and Edge
+
+New images built by this installer package the upstream Chromium extension before Docker builds the image. Download `/launchy-extension-chromium.zip` from your HTTPS site, extract it to a permanent folder, and open `brave://extensions` (or the equivalent browser extensions page). Enable Developer mode and choose **Load unpacked**. Select the folder containing `manifest.json`. Enter your HTTPS Launchy address and sign in. The extension requests access to all sites so it can connect to a self-hosted URL.
+
+Older managed CTs retain their installed management script. Downloading this installer or restarting an existing container does not add the ZIP. If the server returns “Extension not found”, download the [upstream source](https://github.com/Progerance/launchy/archive/refs/heads/main.zip), extract it, and load the `extensions/chromium` folder directly. No server changes are required.
 
 ## Troubleshooting
 
