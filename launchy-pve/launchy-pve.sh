@@ -286,6 +286,11 @@ fi
 systemctl is-active dbus.service
 docker info >/dev/null
 chmod 600 /opt/launchy/.env
+# Keep explicit administrator choices when resuming or migrating.
+if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?ALLOW_PRIVATE_FETCH([[:space:]]*=|[[:space:]]*$)' /opt/launchy/.env; then
+  printf '\nALLOW_PRIVATE_FETCH=1\n' >> /opt/launchy/.env
+fi
+echo 'Private network fetching defaults to enabled for all server-side URL requests. Review /opt/launchy/.env if users are untrusted.'
 install -d -m 700 /etc/launchy /var/lib/launchy-manager/backups
 id launchy-caddy >/dev/null 2>&1 || useradd -r -d /var/lib/launchy-caddy -s /usr/sbin/nologin launchy-caddy
 install -d -o launchy-caddy -g launchy-caddy -m 700 /var/lib/launchy-caddy
