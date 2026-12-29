@@ -432,6 +432,23 @@ def check():
     print(report)
     return latest
 
+def package_chromium(checkout):
+    import zipfile
+    src = checkout / 'extensions/chromium'
+    manifest = json.loads((src/'manifest.json').read_text())
+    popup = manifest['action']['default_popup']
+    for name in [popup, 'popup.js', 'popup.css', *manifest['icons'].values()]:
+        if not (src/name).is_file():
+            raise ValueError('Missing extension file: '+name)
+    archive = checkout/'public/launchy-extension-chromium.zip'
+    with zipfile.ZipFile(archive, 'w', zipfile.ZIP_DEFLATED) as z:
+        for item in sorted(src.rglob('*')):
+            if item.is_file() and not item.is_symlink():
+                z.write(item, item.relative_to(src))
+        z.write(checkout/'LICENSE', 'LICENSE')
+    # The Docker build runs with a restrictive umask. Serve the ZIP as a public asset.
+    archive.chmod(0o644)
+
 def build(rev):
     # The build context must never contain production data or .env.
     with tempfile.TemporaryDirectory(dir=state) as tmp:
@@ -439,6 +456,7 @@ def build(rev):
         actual = run('git','-C',tmp,'rev-parse','HEAD',capture=True)
         if rev and actual != rev:
             raise ValueError('main moved during download. Review and retry.')
+        package_chromium(Path(tmp))
         run('docker','build','--pull','-t',image(actual),tmp)
         return actual
 
