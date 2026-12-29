@@ -19,19 +19,21 @@ bash launchy-pve.sh --upgrade 123
 bash launchy-pve.sh
 ```
 
+The installer asks **Allow users to create their own Launchy accounts via HTTPS? (yes/no)**. You must choose explicitly. Answer yes to let anyone who can reach Launchy register, or no to block self-registration through Caddy. Either choice keeps `launchy user-add` available inside the CT. Updating the installer on disk does not change a running site.
+
 Reserve the reported address in DHCP. In pfSense DNS Resolver add a host override pointing the chosen name to this address. Caddy listens on all CT IPv4 interfaces. If the address changes, update the DNS override. Docker remains bound to 127.0.0.1:3080. Use HTTPS explicitly. New installations store a random admin password in /root/launchy-initial-password inside the CT. Change it and remove the file. The old Compose file in a migrated checkout is obsolete. Do not run docker compose from /opt/launchy.
 
 ## Verify from a workstation
 
-Replace the sample host and IP. Expect a valid certificate, a working dashboard, HTTP 403 for the registration endpoint and no direct connection on port 3080.
+Replace the sample host and IP. Expect a valid certificate, a working dashboard and no direct connection on port 3080.
 
 ```bash
 curl -I https://start.example.com/
-curl -i https://start.example.com/api/auth/register
+curl -i -H 'Content-Type: application/json' -d '{}' https://start.example.com/api/auth/register
 curl --connect-timeout 3 http://192.168.10.45:3080/
 ```
 
-The registration block is at Caddy. Processes inside the dedicated LXC can still reach the registration API directly. Anyone who can reach the server can view anonymous shared pages.
+The empty registration request creates no account. Expect HTTP 403 if you answered no or a missing-fields error from Launchy if you answered yes. Processes inside the dedicated LXC can still reach the registration API directly. Anyone who can reach the server can view anonymous shared pages.
 
 ## Inside the LXC
 

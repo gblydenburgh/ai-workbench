@@ -232,6 +232,14 @@ pct start "$id"
 done
 read -rp 'Internal FQDN in your registered DNS zone: ' fqdn
 read -rp 'ACME email: ' email
+while true; do
+  read -rp 'Allow users to create their own Launchy accounts via HTTPS? (yes/no): ' choice || die "Registration choice required."
+  case ${choice,,} in
+    y|yes) registration=allow; break ;;
+    n|no) registration=block; break ;;
+    *) echo 'Please answer yes or no. There is no default.' >&2 ;;
+  esac
+done
 read -rp 'ClouDNS API user ID, or sub:12345 for a sub-user: ' authid
 key=CLOUDNS_AUTH_ID
 if [[ $authid == sub:* ]]; then key=CLOUDNS_SUB_AUTH_ID; authid=${authid#sub:}; fi
@@ -248,9 +256,9 @@ VALIDATE
 IFS= read -rsp 'ClouDNS API password (hidden): ' token
 echo
 [[ -n $token ]] || die "Missing API password"
-guest bash -se -- "$mode" "$fqdn" "$email" <<'GUEST'
+guest bash -se -- "$mode" "$fqdn" "$email" "$registration" <<'GUEST'
 set -euo pipefail
-mode=$1 fqdn=$2 email=$3
+mode=$1 fqdn=$2 email=$3 registration=$4
 umask 022
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
@@ -309,6 +317,12 @@ services:
       NODE_ENV: production
       PORT: "3000"
 YAML
+case "$registration" in
+  allow) signup_rules='' ;;
+  block) signup_rules='    @signup path_regexp signup (?i)^/+api/+auth/+register/*
+    respond @signup 403' ;;
+  *) echo 'Missing registration choice' >&2; exit 1 ;;
+esac
 cat >/var/lib/launchy-caddy/Caddyfile <<CADDY
 {
     admin off
@@ -322,11 +336,8 @@ $fqdn {
         dns cloudns
         resolvers 1.1.1.1 9.9.9.9
     }
-    @signup path_regexp signup (?i)^/+api/+auth/+register/*
-    route {
-        respond @signup 403
-        reverse_proxy 127.0.0.1:3080
-    }
+$signup_rules
+    reverse_proxy 127.0.0.1:3080
 }
 CADDY
 cat >/etc/systemd/system/launchy-caddy.service <<'SERVICE'
