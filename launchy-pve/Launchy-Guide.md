@@ -1,6 +1,6 @@
 # Launchy for Proxmox VE
 
-[Download the standalone installer](https://raw.githubusercontent.com/gblydenburgh/ai-workbench/9defafed77445efe698a54cdb2c70e73dc87a4dc/launchy-pve/launchy-pve.sh) · [View source](https://github.com/gblydenburgh/ai-workbench/blob/9defafed77445efe698a54cdb2c70e73dc87a4dc/launchy-pve/launchy-pve.sh)
+[Download the standalone installer](https://raw.githubusercontent.com/gblydenburgh/ai-workbench/7048f96cda5907360ce644713498f7f9f3011ec7/launchy-pve/launchy-pve.sh) · [View source](https://github.com/gblydenburgh/ai-workbench/blob/7048f96cda5907360ce644713498f7f9f3011ec7/launchy-pve/launchy-pve.sh)
 
 The default creates a dedicated, unprivileged Debian 13 LXC running Launchy directly under Node.js 22 and systemd. Docker is optional. Both paths include Caddy, Let's Encrypt DNS-01 through ClouDNS, Chromium extension packaging and daily update checks. Application deployment remains manual.
 
@@ -11,8 +11,8 @@ The default creates a dedicated, unprivileged Debian 13 LXC running Launchy dire
 Run on the target amd64 PVE node as root, with quorum and working internet access. The following selects the reviewed installer revision. Run the install command only after the checksum reports OK.
 
 ```bash
-curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/9defafed77445efe698a54cdb2c70e73dc87a4dc/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
-echo 'c3fe8f4a5e72b9cbb76d6b0c9fe2d14794e8320a8dff197a22e27223ba59884f  launchy-pve.sh' | sha256sum -c - &&
+curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/7048f96cda5907360ce644713498f7f9f3011ec7/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
+echo '8b7803f7593d4ae494e602898aa70cddaef1571e318f36b5119f0a194afeae73  launchy-pve.sh' | sha256sum -c - &&
 bash launchy-pve.sh --native
 ```
 
@@ -24,7 +24,7 @@ Run `bash launchy-pve.sh` for the menu. Press Enter to select native. Replace 10
 
 | PVE command | Effect |
 |---|---|
-| `bash launchy-pve.sh --native` | Create a new native CT without Docker or nesting |
+| `bash launchy-pve.sh --native` | Create a new native CT with systemd nesting enabled and no Docker |
 | `bash launchy-pve.sh --docker` | Create a Docker CT with nesting and keyctl |
 | `bash launchy-pve.sh --migrate 105` | Convert a running managed Docker install in place |
 | `bash launchy-pve.sh --update-tools 105` | Replace only the management command in a running managed CT |
@@ -136,3 +136,7 @@ df -h /
 For native services use `journalctl -u launchy -n 60 --no-pager`. For Docker use `docker logs --tail 60 launchy`.
 
 [Launchy upstream](https://github.com/Progerance/launchy) · [ClouDNS module](https://github.com/caddy-dns/cloudns) · [Caddy HTTPS](https://caddyserver.com/docs/automatic-https)
+
+### Systemd 257 nesting warning on older native CTs
+
+New native CTs enable nesting for systemd service isolation. To correct an existing CT, wait for installation to finish, shut down the CT, then open **Options → Features → Edit** in Proxmox. Enable **Nesting**, preserve the other feature selections, and start the CT again. Check `launchy status` inside the CT. This requires no reinstall. Docker CTs already enable nesting and keyctl.
