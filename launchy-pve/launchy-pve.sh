@@ -1,18 +1,56 @@
 #!/usr/bin/env bash
-# Run interactively on the PVE node: bash launchy-pve.sh [--upgrade CTID | --resume CTID]
+# Run interactively on the PVE node: bash launchy-pve.sh (default: native)
 # Fresh installs support CTID, STORAGE, TEMPLATE_STORAGE and BRIDGE overrides.
 set -Eeuo pipefail
 umask 022
 die() { echo "Launchy: $*" >&2; exit 1; }
 [[ $EUID == 0 && $(uname -m) == x86_64 ]] || die "Requires amd64 and root."
+if [[ ${1:-} == --help || ${1:-} == -h ]]; then
+  echo 'bash launchy-pve.sh [--native | --docker | --resume ID | --migrate ID | --update-tools ID | --upgrade ID]'
+  exit 0
+fi
 for tool in pct pveam pvesh pvesm ip python3; do command -v "$tool" >/dev/null || die "Missing $tool. Run on the PVE host."; done
 mode=new
-if (( $# )); then
-  [[ $# == 2 && ( $1 == --upgrade || $1 == --resume ) && $2 =~ ^[1-9][0-9]{2,8}$ ]] || die "Usage: bash launchy-pve.sh [--upgrade CTID | --resume CTID]"
-  mode=${1#--}
-  id=$2
-fi
+backend=native
+self=$(readlink -f "${BASH_SOURCE[0]}")
 guest() { pct exec "$id" -- "$@"; }
+usage() { echo 'bash launchy-pve.sh [--native | --docker | --resume ID | --migrate ID | --update-tools ID | --upgrade ID]'; }
+if (( ! $# )); then
+  printf '%s\n' 'Launchy for Proxmox VE' '1. Native Node.js (default)' '2. Docker' '3. Migrate managed Docker to native' '4. Update management tools' '5. Resume unfinished CT' '6. Exit'
+  read -rp 'Selection [1]: ' pick
+  case ${pick:-1} in
+    1) set -- --native ;;
+    2) set -- --docker ;;
+    3|4|5) read -rp 'CT ID: ' ct
+      case $pick in 3) set -- --migrate "$ct";; 4) set -- --update-tools "$ct";; 5) set -- --resume "$ct";; esac ;;
+    6|q) exit 0 ;;
+    *) die "Invalid selection" ;;
+  esac
+fi
+case $1 in
+  --native|--docker) [[ $# == 1 ]] || die "Unexpected argument"; backend=${1#--} ;;
+  --upgrade|--resume|--migrate|--update-tools)
+    [[ $# == 2 && $2 =~ ^[1-9][0-9]{2,8}$ ]] || die "Provide a numeric CT ID"
+    id=$2; mode=${1#--}; backend=docker ;;
+  --help|-h) usage; exit 0 ;;
+  *) usage; exit 1 ;;
+esac
+extract_section() {
+  awk -v start="# BEGIN $1" -v end="# END $1" '$0==end {exit} inside {print} $0==start {inside=1}' "$self"
+}
+if [[ $mode == update-tools || $mode == migrate ]]; then
+  guest bash -ec 'test -s /var/lib/launchy-manager/revision && test -x /usr/local/sbin/launchy && test -f /opt/launchy/data/launchy.db && test -f /etc/launchy/dns.env' || die 'A running managed CT is required.'
+  read -rp "Back up CT $id. Type $id to confirm $mode: " confirm
+  [[ $confirm == "$id" ]] || die "Cancelled"
+  if [[ $mode == migrate ]]; then
+    guest bash -ec 'test ! -e /var/lib/launchy-manager/native && test -f /var/lib/launchy-manager/compose.yaml && test ! -e /etc/systemd/system/launchy.service && test "$(docker inspect -f "{{.State.Running}}" launchy)" = true'
+    extract_section NATIVE | guest bash -se
+  fi
+  extract_section TOOLS | guest bash -se
+  if [[ $mode == migrate ]]; then guest /usr/local/sbin/launchy _migrate; fi
+  guest /usr/local/sbin/launchy status
+  exit 0
+fi
 if [[ $mode == upgrade ]]; then
   guest bash -ec 'test -d /opt/launchy/.git && test -f /opt/launchy/data/launchy.db && test -f /opt/launchy/.env && test ! -e /var/lib/launchy-manager && docker inspect launchy >/dev/null && grep -q "^VERSION_CODENAME=trixie" /etc/os-release' || die "Expected a running original Launchy Debian 13 CT. Already managed? Use launchy update."
   read -rp "Back up CT $id first. Type its ID to migrate it in place: " confirm
@@ -20,6 +58,7 @@ if [[ $mode == upgrade ]]; then
 fi
 if [[ $mode == resume ]]; then
   config=$(pct config "$id")
+  if grep -Eq '^tags: .*launchy-native' <<<"$config"; then backend=native; fi
   grep -qx 'hostname: launchy' <<<"$config" && grep -qx 'unprivileged: 1' <<<"$config" &&
     grep -qx 'ostype: debian' <<<"$config" && [[ $(pct status "$id") == 'status: stopped' ]] ||
     die "Resume requires a stopped unprivileged Debian CT named launchy."
@@ -95,8 +134,10 @@ volume="$cache:vztmpl/$template"
 if ! pveam list "$cache" | awk -v v="$volume" '$1==v {found=1} END {exit !found}'; then
   pveam download "$cache" "$template"
 fi
+options=(--tags launchy-native)
+if [[ $backend == docker ]]; then options=(--features nesting=1,keyctl=1 --tags launchy-docker); fi
 pct create "$id" "$volume" --hostname launchy --rootfs "$disk:12" \
-  --cores 1 --memory 1024 --swap 512 --unprivileged 1 --features nesting=1,keyctl=1 \
+  --cores 1 --memory 1024 --swap 512 --unprivileged 1 "${options[@]}" \
   --net0 "name=eth0,bridge=$bridge,ip=dhcp,type=veth" --onboot 0
 fi
 if [[ $mode != upgrade ]]; then
@@ -124,6 +165,13 @@ ADDRESS
 if [[ $mode == resume ]]; then
   guest bash -ec '
     grep -q "^VERSION_CODENAME=trixie" /etc/os-release || exit 1
+    if [[ $1 == native ]]; then
+      test ! -e /var/lib/launchy-manager/revision
+      test ! -e /opt/launchy/.git
+      test ! -e /opt/launchy/data/launchy.db
+      test ! -e /var/lib/docker
+      exit 0
+    fi
     if [[ ! -e /opt/launchy && ! -e /var/lib/launchy-manager && ! -e /etc/launchy && ! -e /var/lib/docker ]] && ! command -v docker; then
       exit 0
     fi
@@ -141,7 +189,7 @@ if [[ $mode == resume ]]; then
     containers=$(docker ps -aq --filter name=^/launchy$)
     test -z "$containers"
     echo "Resuming staged installation. Preserving the existing JWT secret."
-  ' </dev/null || { echo "Refusing resume. Expected an unfinished Debian 13 Launchy CT with no deployed application." >&2; failed; }
+  ' _ "$backend" </dev/null || { echo "Refusing resume. Expected an unfinished Debian 13 Launchy CT with no deployed application." >&2; failed; }
   mode=new
 fi
 result=$(trap - ERR; guest bash -se -- "$mode" <<'PREFLIGHT'
@@ -256,13 +304,56 @@ VALIDATE
 IFS= read -rsp 'ClouDNS API password (hidden): ' token
 echo
 [[ -n $token ]] || die "Missing API password"
-guest bash -se -- "$mode" "$fqdn" "$email" "$registration" <<'GUEST'
+guest bash -se -- "$mode" "$fqdn" "$email" "$registration" "$backend" <<'GUEST'
 set -euo pipefail
-mode=$1 fqdn=$2 email=$3 registration=$4
+mode=$1 fqdn=$2 email=$3 registration=$4 backend=$5
 umask 022
 export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
 apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y ca-certificates curl git openssl python3 iproute2
+if [[ $backend == native ]]; then
+# BEGIN NATIVE
+set -euo pipefail
+umask 022
+export DEBIAN_FRONTEND=noninteractive LC_ALL=C.UTF-8
+apt-get -o Acquire::Retries=3 update --error-on=any </dev/null
+apt-get install -y ca-certificates curl gnupg build-essential python3 git openssl dbus </dev/null
+install -d -m 755 /etc/apt/keyrings
+curl -fsSL --retry 3 https://deb.nodesource.com/gpgkey/nodesource-repo.gpg.key | gpg --batch --yes --dearmor -o /etc/apt/keyrings/launchy-node.gpg
+chmod 644 /etc/apt/keyrings/launchy-node.gpg
+echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/launchy-node.gpg] https://deb.nodesource.com/node_22.x nodistro main' >/etc/apt/sources.list.d/launchy-node.list
+apt-get -o Acquire::Retries=3 update --error-on=any </dev/null
+apt-get install -y nodejs </dev/null
+node -e 'if(process.versions.node.split(".")[0] !== "22") process.exit(1)'
+for user in launchy launchy-build; do
+  id "$user" >/dev/null 2>&1 || useradd -r -U -M -d /nonexistent -s /usr/sbin/nologin "$user"
+done
+install -d -m 755 /opt/launchy /opt/launchy/releases
+cat >/etc/systemd/system/launchy.service <<'UNIT'
+[Unit]
+Description=Launchy native dashboard
+After=network.target
+[Service]
+User=launchy
+Group=launchy
+WorkingDirectory=/opt/launchy/current
+EnvironmentFile=/opt/launchy/.env
+ExecStart=/usr/bin/env PORT=3080 NODE_ENV=production /usr/bin/node server.js
+Restart=on-failure
+RestartSec=5
+NoNewPrivileges=true
+ProtectSystem=strict
+ReadWritePaths=/opt/launchy/data
+PrivateTmp=true
+ProtectHome=true
+UMask=0077
+[Install]
+WantedBy=multi-user.target
+UNIT
+systemctl daemon-reload
+# END NATIVE
+fi
 if [[ $mode == new && ! -f /opt/launchy/.env ]]; then
+if [[ $backend == docker ]]; then
 install -d -m 0755 /etc/apt/keyrings
 curl -fsSL --retry 4 https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
 chmod 644 /etc/apt/keyrings/docker.asc
@@ -270,12 +361,13 @@ echo 'deb [arch=amd64 signed-by=/etc/apt/keyrings/docker.asc] https://download.d
 apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 update --error-on=any
 apt-get -o Acquire::ForceIPv4=true -o Acquire::Retries=5 install -y docker-ce docker-ce-cli containerd.io docker-buildx-plugin docker-compose-plugin
 systemctl enable --now docker
+fi
   mkdir -p /opt/launchy/data
   secret=$(openssl rand -hex 48)
   (umask 077; printf 'JWT_SECRET=%s\n' "$secret" > /opt/launchy/.env)
   unset secret
 fi
-echo "Checking the CT system bus and Docker..."
+echo "Checking the CT system bus..."
 systemctl daemon-reload
 if ! systemctl is-active --quiet dbus.service; then
   systemctl start dbus.socket dbus.service || {
@@ -284,7 +376,7 @@ if ! systemctl is-active --quiet dbus.service; then
   }
 fi
 systemctl is-active dbus.service
-docker info >/dev/null
+if [[ $backend == docker ]]; then docker info >/dev/null; fi
 chmod 600 /opt/launchy/.env
 # Keep explicit administrator choices when resuming or migrating.
 if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?ALLOW_PRIVATE_FETCH([[:space:]]*=|[[:space:]]*$)' /opt/launchy/.env; then
@@ -292,6 +384,10 @@ if ! grep -Eq '^[[:space:]]*(export[[:space:]]+)?ALLOW_PRIVATE_FETCH([[:space:]]
 fi
 echo 'Private network fetching defaults to enabled for all server-side URL requests. Review /opt/launchy/.env if users are untrusted.'
 install -d -m 700 /etc/launchy /var/lib/launchy-manager/backups
+if [[ $backend == native ]]; then
+  echo 1 >/var/lib/launchy-manager/native
+  install -d -o launchy -g launchy -m 700 /opt/launchy/data
+fi
 id launchy-caddy >/dev/null 2>&1 || useradd -r -d /var/lib/launchy-caddy -s /usr/sbin/nologin launchy-caddy
 install -d -o launchy-caddy -g launchy-caddy -m 700 /var/lib/launchy-caddy
 bin=/usr/local/bin/launchy-caddy
@@ -299,6 +395,20 @@ if [[ -x $bin ]] && "$bin" list-modules | grep -Fx dns.providers.cloudns; then
   echo "Reusing installed Caddy with ClouDNS."
 elif ! (curl -fsSL --retry 2 --max-time 180 'https://caddyserver.com/api/download?os=linux&arch=amd64&p=github.com%2Fcaddy-dns%2Fcloudns' -o "$bin" &&
       chmod 755 "$bin" && "$bin" list-modules | grep -Fx dns.providers.cloudns); then
+  if [[ $backend == native ]]; then
+    echo "Building Caddy with ClouDNS locally using xcaddy..."
+    apt-get install -y golang-go </dev/null
+    tmp=$(mktemp -d)
+    chown launchy-build:launchy-build "$tmp"
+    runuser -u launchy-build -- env HOME="$tmp" GOBIN="$tmp" GOTOOLCHAIN=auto GOMAXPROCS=1 GOMEMLIMIT=600MiB bash -ec '
+      cd "$HOME"
+      go install github.com/caddyserver/xcaddy/cmd/xcaddy@latest
+      ./xcaddy build --with github.com/caddy-dns/cloudns --output "$HOME/caddy"
+    ' </dev/null
+    install -m 755 "$tmp/caddy" "$bin"
+    rm -rf -- "$tmp"
+    "$bin" list-modules | grep -Fx dns.providers.cloudns
+  else
   echo "Building the ClouDNS module with the official Caddy builder..."
   tmp=$(mktemp -d)
   docker run --rm --pull always -e GOMAXPROCS=1 -e GOMEMLIMIT=600MiB -v "$tmp:/out" caddy:builder \
@@ -306,7 +416,9 @@ elif ! (curl -fsSL --retry 2 --max-time 180 'https://caddyserver.com/api/downloa
   install -m 755 "$tmp/caddy" "$bin"
   rm -f "$tmp/caddy"; rmdir "$tmp"
   "$bin" list-modules | grep -Fx dns.providers.cloudns
+  fi
 fi
+if [[ $backend == docker ]]; then
 cat >/var/lib/launchy-manager/compose.yaml <<'YAML'
 services:
   launchy:
@@ -322,6 +434,7 @@ services:
       NODE_ENV: production
       PORT: "3000"
 YAML
+fi
 case "$registration" in
   allow) signup_rules='' ;;
   block) signup_rules='    @signup path_regexp signup (?i)^/+api/+auth/+register/*
@@ -331,7 +444,6 @@ esac
 cat >/var/lib/launchy-caddy/Caddyfile <<CADDY
 {
     admin off
-    auto_https disable_redirects
     email $email
     acme_ca https://acme-v02.api.letsencrypt.org/directory
 }
@@ -348,7 +460,7 @@ CADDY
 cat >/etc/systemd/system/launchy-caddy.service <<'SERVICE'
 [Unit]
 Description=Launchy HTTPS (Caddy)
-After=network-online.target docker.service
+After=network-online.target
 Wants=network-online.target
 [Service]
 User=launchy-caddy
@@ -389,7 +501,11 @@ Persistent=true
 [Install]
 WantedBy=timers.target
 TIMER
-cat >/usr/local/sbin/launchy <<'MANAGER'
+# BEGIN TOOLS
+set -euo pipefail
+umask 022
+tool=$(mktemp /usr/local/sbin/.launchy.XXXXXX)
+cat >"$tool" <<'MANAGER'
 #!/usr/bin/python3
 """Local Launchy management for a dedicated Debian LXC."""
 import datetime, fcntl, getpass, json, os, re, shutil, subprocess, sys, tempfile, time
@@ -403,7 +519,7 @@ backups = state / 'backups'
 current = state / 'revision'
 repo = 'https://github.com/Progerance/launchy.git'
 compose = ['docker','compose','-p','launchy','-f',str(state/'compose.yaml')]
-usage = 'launchy check | version | update | backup | restore ID | rollback | status | logs | restart | user-add [NAME]'
+usage = 'launchy check | version | update | backup | restore ID | rollback | status | logs | restart | user-add [NAME] | extensions | self-update | registration enable|disable | private-fetch enable|disable'
 
 def run(*args, capture=False, **kw):
     p = subprocess.run(args, check=True, text=True, stdout=subprocess.PIPE if capture else None, **kw)
@@ -449,7 +565,152 @@ def package_chromium(checkout):
     # The Docker build runs with a restrictive umask. Serve the ZIP as a public asset.
     archive.chmod(0o644)
 
+def native():
+    return (state/'native').exists()
+
+def release(rev):
+    image(rev)
+    return root/'releases'/rev
+
+def prepare_native(rev):
+    dest=release(rev)
+    if (dest/'.ready').is_file():
+        return
+    with tempfile.TemporaryDirectory(dir='/var/tmp') as tmp:
+        path=Path(tmp)
+        run('git','init','-q',tmp)
+        run('git','-C',tmp,'fetch','--depth=1',repo,rev)
+        run('git','-C',tmp,'checkout','-q','--detach','FETCH_HEAD')
+        if run('git','-C',tmp,'rev-parse','HEAD',capture=True)!=rev:
+            raise ValueError('Wrong checkout')
+        shutil.rmtree(path/'.git')
+        server=path/'server.js'
+        source=server.read_text()
+        if source.count('app.listen(PORT, () => {')!=1:
+            raise ValueError('Upstream listener changed. Review before deploying.')
+        server.write_text(source.replace('app.listen(PORT, () => {',"app.listen(PORT, '127.0.0.1', () => {"))
+        run('chown','-R','launchy-build:launchy-build',tmp)
+        run('runuser','-u','launchy-build','--','env','HOME='+tmp,'npm_config_jobs=1',
+            'npm','ci','--omit=dev','--no-audit','--no-fund',cwd=tmp,stdin=subprocess.DEVNULL)
+        shutil.rmtree(path/'.npm',ignore_errors=True)
+        run('chown','-R','root:root',tmp)
+        run('chmod','-R','u+rwX,go+rX,go-w',tmp)
+        package_chromium(path)
+        if (path/'data').is_dir():
+            (path/'data').rmdir()
+        (path/'data').symlink_to(root/'data',target_is_directory=True)
+        (path/'.ready').touch()
+        stage=dest.with_suffix('.staging')
+        if stage.exists(): shutil.rmtree(stage)
+        shutil.copytree(path,stage,symlinks=True)
+        stage.rename(dest)
+
+def activate(rev):
+    dest=release(rev)
+    if not (dest/'.ready').is_file(): raise ValueError('Missing native release')
+    if (root/'data').is_symlink(): raise ValueError('Unexpected data symlink')
+    run('chown','-R','launchy:launchy',root/'data')
+    link=root/'.next'
+    link.unlink(missing_ok=True)
+    link.symlink_to(dest)
+    link.replace(root/'current')
+    run('systemctl','restart','launchy.service')
+    health()
+    sockets=run('ss','-H','-lnt','sport = :3080',capture=True).splitlines()
+    if len(sockets)!=1 or sockets[0].split()[3]!='127.0.0.1:3080':
+        run('systemctl','stop','launchy.service')
+        raise RuntimeError('Unexpected listener for native backend')
+    write(current,rev)
+
+def service(action):
+    if native(): run('systemctl',action,'launchy.service')
+    else: run('docker',action,'launchy')
+
+def migrate():
+    if native(): raise ValueError('Already native')
+    rev=revision()
+    prepare_native(rev)
+    previous=snapshot()
+    try:
+        run('docker','update','--restart=no','launchy')
+        write(state/'native','1')
+        activate(rev)
+        run('systemctl','enable','launchy.service')
+        write(state/'rollback',previous.name)
+    except BaseException:
+        subprocess.run(['systemctl','disable','--now','launchy.service'])
+        (state/'native').unlink(missing_ok=True)
+        apply_backup(previous)
+        raise
+    print('Native launch succeeded. Docker container stopped and retained. Backup:',previous.name)
+
+def extensions():
+    with tempfile.TemporaryDirectory(dir=state) as tmp:
+        path=Path(tmp)
+        rev=revision()
+        run('git','init','-q',tmp)
+        run('git','-C',tmp,'fetch','--depth=1',repo,rev)
+        run('git','-C',tmp,'checkout','-q','--detach','FETCH_HEAD')
+        package_chromium(path)
+        name='launchy-extension-chromium.zip'
+        if native():
+            shutil.copyfile(path/'public'/name,release(rev)/'public'/name)
+            (release(rev)/'public'/name).chmod(0o644)
+        else:
+            run('docker','cp',path/'public'/name,'launchy:/app/public/'+name)
+        print('Download /'+name+' from the dashboard host.')
+
+def toggle(cmd,action):
+    if action not in ('enable','disable'): raise ValueError(usage)
+    enabled=action=='enable'
+    if cmd=='private-fetch':
+        p=root/'.env'
+        before=p.read_text()
+        cleaned=re.sub(r'(?m)^\s*(?:export\s+)?ALLOW_PRIVATE_FETCH\s*=.*$','',before)
+        write(p,cleaned.rstrip()+'\nALLOW_PRIVATE_FETCH='+str(int(enabled)))
+        try: up(revision())
+        except BaseException:
+            write(p,before.rstrip('\n'))
+            up(revision())
+            raise
+    else:
+        p=Path('/var/lib/launchy-caddy/Caddyfile')
+        before=p.read_text()
+        lines=[l for l in before.splitlines() if not l.strip().startswith(('@signup ','respond @signup '))]
+        matches=[i for i,l in enumerate(lines) if l.strip()=='reverse_proxy 127.0.0.1:3080']
+        if len(matches)!=1: raise ValueError('Unexpected Caddyfile')
+        i=matches[0]
+        if not enabled:
+            lines[i:i]=['    @signup path_regexp signup (?i)^/+api/+auth/+register/*','    respond @signup 403']
+        def save(text):
+            p.write_text(text)
+            run('systemctl','restart','launchy-caddy')
+        try: save('\n'.join(lines)+'\n')
+        except BaseException:
+            save(before)
+            raise
+    print(cmd,action+'d')
+
+def self_update():
+    import hashlib
+    url='https://raw.githubusercontent.com/gblydenburgh/ai-workbench/main/launchy-pve/launchy-pve.sh'
+    with urlopen(url,timeout=30) as response:
+        data=response.read().decode()
+    code=data.split("<<'MANAGER'\n",1)[1].split('\nMANAGER\n',1)[0]+'\n'
+    compile(code,'launchy','exec')
+    if 'def native()' not in code: raise ValueError('Incompatible manager')
+    print('New manager SHA256',hashlib.sha256(code.encode()).hexdigest())
+    if input('Type UPDATE to replace the local management command: ')!='UPDATE': return
+    target=Path('/usr/local/sbin/launchy')
+    shutil.copy2(target,state/'launchy.previous')
+    write(target,code.rstrip('\n'))
+    target.chmod(0o755)
+
 def build(rev):
+    if native():
+        rev=rev or run('git','ls-remote','--exit-code',repo,'refs/heads/main',capture=True).split()[0]
+        prepare_native(rev)
+        return rev
     # The build context must never contain production data or .env.
     with tempfile.TemporaryDirectory(dir=state) as tmp:
         run('git','clone','--depth','1','--branch','main',repo,tmp)
@@ -472,9 +733,10 @@ def health():
     raise RuntimeError('Launchy did not respond on loopback')
 
 def up(rev):
+    if native(): return activate(rev)
     run(*compose,'up','-d','--force-recreate','--pull','never',env=dict(os.environ,LAUNCHY_IMAGE=image(rev)))
     if run('docker','port','launchy','3000/tcp',capture=True) != '127.0.0.1:3080':
-        run('docker','stop','launchy')
+        service('stop')
         raise RuntimeError('Unexpected Docker port mapping')
     health()
     write(current,rev)
@@ -483,13 +745,13 @@ def snapshot():
     name = datetime.datetime.now(datetime.timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')
     dest = backups/name
     dest.mkdir()
-    run('docker','stop','launchy')
+    service('stop')
     try:
         run('tar','-C',root,'-czf',dest/'app.tgz','data','.env')
         write(dest/'revision',revision())
     except BaseException:
         shutil.rmtree(dest,ignore_errors=True)
-        run('docker','start','launchy')
+        service('start')
         raise
     print('Backup',name,flush=True)
     return dest
@@ -498,13 +760,16 @@ def verify(dest):
     if not re.fullmatch('[0-9]{8}T[0-9]{12}Z',dest.name) or dest.parent != backups:
         raise ValueError('Use an ID from launchy status')
     rev = (dest/'revision').read_text().strip()
-    run('docker','image','inspect',image(rev),capture=True)
+    if native():
+        if not (release(rev)/'.ready').is_file(): raise ValueError('Matching native release is missing')
+    else: run('docker','image','inspect',image(rev),capture=True)
     run('tar','-tzf',dest/'app.tgz',capture=True)
     return rev
 
 def apply_backup(dest):
     rev = verify(dest)
-    if run('docker','ps','-aq','--filter','name=^/launchy$',capture=True):
+    if native(): service('stop')
+    elif run('docker','ps','-aq','--filter','name=^/launchy$',capture=True):
         run('docker','rm','-f','launchy')
     with tempfile.TemporaryDirectory(dir=root) as tmp:
         run('tar','-xzf',dest/'app.tgz','-C',tmp)
@@ -562,11 +827,14 @@ def main():
     os.umask(0o077)
     os.environ['NO_PROXY']='127.0.0.1,localhost'
     if cmd == 'logs':
+        if native(): os.execvp('journalctl',['journalctl','-u','launchy.service','-n','100','-f'])
         os.execvp('docker',['docker','logs','--tail','100','-f','launchy'])
     lock = (state/'lock').open('w')
     fcntl.flock(lock,fcntl.LOCK_EX|fcntl.LOCK_NB)
     if cmd == '_install' and not current.exists():
-        if (root/'.git').exists():
+        if native():
+            up(build(None))
+        elif (root/'.git').exists():
             rev = run('git','-C',root,'rev-parse','HEAD',capture=True)
             run('docker','tag',run('docker','inspect','-f','{{.Image}}','launchy',capture=True),image(rev))
             write(current,rev)
@@ -575,24 +843,29 @@ def main():
             up(rev)
         else:
             up(build(None))
+    elif cmd == '_migrate': migrate()
+    elif cmd == 'self-update': self_update()
+    elif cmd == 'extensions': extensions()
+    elif cmd in ('registration','private-fetch') and len(sys.argv)==3: toggle(cmd,sys.argv[2])
     elif cmd == 'version': print(revision())
     elif cmd == 'check': check()
     elif cmd == 'update': change()
     elif cmd == 'backup':
         snapshot()
-        run('docker','start','launchy')
+        service('start')
         health()
     elif cmd == 'rollback': change(backups/(state/'rollback').read_text().strip())
     elif cmd == 'restore' and len(sys.argv)==3: change(backups/sys.argv[2])
     elif cmd == 'restart':
-        run('docker','restart','launchy')
+        service('restart')
         health()
     elif cmd == 'user-add': add_user()
     elif cmd == 'status':
         print('Installed',revision())
         if (state/'last-check').exists(): print('Last check:',(state/'last-check').read_text().strip())
         print('Backup IDs:',*[p.name for p in sorted(backups.iterdir()) if (p/'revision').exists()])
-        run('docker','ps','-a','--filter','name=^/launchy$')
+        if native(): run('systemctl','is-active','launchy.service')
+        else: run('docker','ps','-a','--filter','name=^/launchy$')
         run('systemctl','is-active','launchy-caddy','launchy-check.timer')
         health()
     else: raise ValueError(usage)
@@ -602,7 +875,11 @@ if __name__ == '__main__':
     except (OSError,ValueError,RuntimeError,subprocess.SubprocessError,EOFError) as exc:
         sys.exit('Launchy: '+str(exc))
 MANAGER
-chmod 755 /usr/local/sbin/launchy
+python3 -c 'import sys; compile(open(sys.argv[1]).read(),"launchy","exec")' "$tool"
+chmod 755 "$tool"
+if [[ -f /usr/local/sbin/launchy ]]; then cp -p /usr/local/sbin/launchy /var/lib/launchy-manager/launchy.previous; fi
+mv -f "$tool" /usr/local/sbin/launchy
+# END TOOLS
 chmod 644 /var/lib/launchy-caddy/Caddyfile
 systemctl daemon-reload
 GUEST
@@ -619,8 +896,15 @@ echo "Deploying Launchy..."
 if [[ $1 == new ]]; then
   umask 077
   openssl rand -hex 20 >/root/launchy-initial-password
-  docker exec -i launchy node -e '
-    const db = require("better-sqlite3")("/app/data/launchy.db");
+  if [[ -f /var/lib/launchy-manager/native ]]; then
+    cd /opt/launchy/current
+    js=(runuser -u launchy -- /usr/bin/node)
+    systemctl enable launchy.service
+  else
+    js=(docker exec -i launchy node)
+  fi
+  "${js[@]}" -e '
+    const db = require("better-sqlite3")("./data/launchy.db");
     const hash = require("bcryptjs").hashSync(require("fs").readFileSync(0,"utf8").trim(), 10);
     if (db.prepare("UPDATE users SET password=? WHERE username=?").run(hash,"admin").changes !== 1) process.exit(1);
   ' </root/launchy-initial-password
