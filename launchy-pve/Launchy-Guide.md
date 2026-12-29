@@ -1,158 +1,138 @@
-# Launchy on Proxmox VE
+# Launchy for Proxmox VE
 
-This guide covers [installer cccb2f3](https://github.com/gblydenburgh/ai-workbench/blob/cccb2f3b9e02e930185748481cf85206e2196c80/launchy-pve/launchy-pve.sh). It runs Launchy in Docker inside a Debian 13 LXC. Caddy handles HTTPS and renews certificates through ClouDNS DNS-01. The installer checks for application updates daily. You decide when to deploy them.
+[Download the standalone installer](https://raw.githubusercontent.com/gblydenburgh/ai-workbench/9defafed77445efe698a54cdb2c70e73dc87a4dc/launchy-pve/launchy-pve.sh) · [View source](https://github.com/gblydenburgh/ai-workbench/blob/9defafed77445efe698a54cdb2c70e73dc87a4dc/launchy-pve/launchy-pve.sh)
 
-## Choose the right command
+The default creates a dedicated, unprivileged Debian 13 LXC running Launchy directly under Node.js 22 and systemd. Docker is optional. Both paths include Caddy, Let's Encrypt DNS-01 through ClouDNS, Chromium extension packaging and daily update checks. Application deployment remains manual.
 
-Replace `105` with your container ID (CTID). Run installer commands as root on the **Proxmox node** that owns the CT.
+## Fresh native installation
 
-| Goal | Where | Command |
-|---|---|---|
-| Create a new CT | PVE node | `bash launchy-pve.sh` |
-| Continue an unfinished, stopped CT | PVE node | `bash launchy-pve.sh --resume 105` |
-| Migrate the original running Docker-only installation | PVE node | `bash launchy-pve.sh --upgrade 105` |
-| Check an existing managed installation | PVE node | `pct exec 105 -- launchy status` |
-| Update the managed Launchy application | Inside the CT | `launchy update` |
+**Before deleting an old CT**, take an independent full Proxmox backup if you want to keep its users, bookmarks, JWT secret or certificates. A fresh install starts with a blank dashboard, new credentials and a new certificate. It does not import the old database. Avoid pointing the same name at two active deployments.
 
-**Running the installer without arguments creates another CT.** If Launchy already works and you only need to fix HTTPS, go to [Troubleshooting](#troubleshooting).
-
-## Download and verify
-
-Run this on the PVE node. The URL selects the exact installer reviewed for this guide. The checksum must report `OK` before you run it.
+Run on the target amd64 PVE node as root, with quorum and working internet access. The following selects the reviewed installer revision. Run the install command only after the checksum reports OK.
 
 ```bash
-curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/cccb2f3b9e02e930185748481cf85206e2196c80/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
-echo 'b07078ace45de16298a1321f2797960c23a0a29acbd43aef3c5debe2094af9b1  launchy-pve.sh' | sha256sum -c - &&
-bash -n launchy-pve.sh
+curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/9defafed77445efe698a54cdb2c70e73dc87a4dc/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
+echo 'c3fe8f4a5e72b9cbb76d6b0c9fe2d14794e8320a8dff197a22e27223ba59884f  launchy-pve.sh' | sha256sum -c - &&
+bash launchy-pve.sh --native
 ```
 
-If GitHub requires authentication, download the linked revision while signed in and transfer the file to the node. The [latest installer on main](launchy-pve.sh) may change and have a different checksum.
+If the repository requires authentication, download the file through GitHub while signed in and transfer it to the node. The installer itself is pinned above. It fetches upstream Launchy main and current package dependencies during installation.
 
-## Before you start
+## Installer choices
 
-- Use an updated amd64 PVE node with quorum. The host needs Python 3 and, for an explicit resolver test, `dig` from `bind9-dnsutils`.
-- A fresh CT uses DHCP on `vmbr0`, one CPU core, 1 GiB RAM, 512 MiB swap and a 12 GiB disk. It is unprivileged with nesting and keyctl enabled. Allow extra resources if the Caddy builder fallback runs.
-- The installer picks the next available CTID and prefers active `local-lvm` disk storage and `local` template storage. Override individual settings if needed, for example `BRIDGE=vmbr1 STORAGE=fast TEMPLATE_STORAGE=local bash launchy-pve.sh`.
-- Choose a hostname in a registered zone you manage at ClouDNS. Create a dedicated API user or sub-user under **API & Resellers** with access to that zone. Restrict source IPs if your outbound address is stable. Certificate transparency logs can reveal the hostname.
-- Allow outbound DNS and web access for Debian, Docker, GitHub, Caddy, ClouDNS and ACME. Caddy uses `1.1.1.1` and `9.9.9.9` for DNS propagation checks. DNS-01 requires no inbound WAN forwarding or public A record.
-- Control access to TCP 443 on your firewall. Caddy listens on all CT IPv4 interfaces without a client subnet filter. The Docker backend listens on `127.0.0.1:3080` inside the CT.
+Run `bash launchy-pve.sh` for the menu. Press Enter to select native. Replace 105 in these commands with the actual CT ID.
 
-## Private network fetching
-
-The installer defaults to `ALLOW_PRIVATE_FETCH=1` in `/opt/launchy/.env` so Launchy can retrieve icons for internal sites. This also lets other server-side fetch features reach private services. Limit access to trusted users, especially if you enable self-registration. Resuming or migrating preserves an explicit value, including `0`. Downloading the installer does not change an already running deployment.
-
-To opt out on a managed CT, set `ALLOW_PRIVATE_FETCH=0` in that file and recreate the container as root inside the CT. Use the same procedure with `1` to enable it on an older installation.
-
-```bash
-LAUNCHY_IMAGE="launchy-local:$(cat /var/lib/launchy-manager/revision)" docker compose -p launchy -f /var/lib/launchy-manager/compose.yaml up -d --force-recreate --pull never
-docker exec launchy printenv ALLOW_PRIVATE_FETCH
-```
-
-## Install and answer the prompts
-
-Run the appropriate command from the table. For **migration**, take a full PVE backup first. The original Debian 13 CT must have the Launchy Git checkout, database, environment file and Docker container. Migration keeps the existing accounts, data, JWT secret and application revision. Use the management commands afterward. The old Compose file under `/opt/launchy` is obsolete.
-
-| Prompt | What to enter |
+| PVE command | Effect |
 |---|---|
-| CT confirmation | For resume or migration, repeat the CTID. |
-| DNS resolver IPv4 | For new or resumed installs, enter a resolver such as `192.168.1.1` or press Enter to inherit settings. You can also set `LAN_DNS`. Migration keeps the existing resolver. |
-| Internal FQDN | Lowercase hostname, for example `home.example.com`. Omit the scheme and port. |
-| ACME email | A working contact email for certificate issuance. |
-| Allow users to create their own Launchy accounts via HTTPS? | **Yes** lets anyone who can reach the site register. **No** makes Caddy return HTTP 403 for registration. There is no default. Both choices support `launchy user-add` locally. |
-| ClouDNS API ID | Enter the numeric API user ID, such as `12345`, or `sub:12345` for a sub-user. |
-| ClouDNS API password | Enter the API password at the hidden prompt. The CT stores it in `/etc/launchy/dns.env`. Keep this file and full CT backups private. |
+| `bash launchy-pve.sh --native` | Create a new native CT without Docker or nesting |
+| `bash launchy-pve.sh --docker` | Create a Docker CT with nesting and keyctl |
+| `bash launchy-pve.sh --migrate 105` | Convert a running managed Docker install in place |
+| `bash launchy-pve.sh --update-tools 105` | Replace only the management command in a running managed CT |
+| `bash launchy-pve.sh --resume 105` | Continue an unfinished, stopped installation |
+| `bash launchy-pve.sh --upgrade 105` | Adopt the original unmanaged Debian 13 Docker installation into managed Docker |
 
-An explicit resolver must return IPv4 addresses for both Debian repository names from the PVE node. The CT then checks its default route, tests lookups as `_apt` and runs an IPv4 APT update before requesting credentials. After a failed DNS test, enter a replacement address or retry the same one. Type `q`, `quit` or `exit` to cancel. A blank retry repeats the prompt. Ctrl+C interrupts a pending query.
+## Prepare
 
-## First login and verification
+- Defaults are one CPU, 1 GiB RAM, 512 MiB swap, a 12 GiB disk and DHCP on vmbr0. Disk and template storage prefer local-lvm and local. Allow extra resources for source builds. Optional overrides include `CTID`, `BRIDGE`, `STORAGE`, `TEMPLATE_STORAGE` and `LAN_DNS`. Example for an unused ID is `CTID=120 BRIDGE=vmbr0 bash launchy-pve.sh --native`.
+- The PVE node needs Python 3 and dig (bind9-dnsutils) for explicit resolver tests. The CT requires outbound access for Debian, GitHub, npm, NodeSource, Caddy, ClouDNS and ACME. Docker installs also need Docker repositories. Caddy checks DNS propagation through 1.1.1.1 and 9.9.9.9.
+- Choose a lowercase hostname in a public DNS zone you manage. In ClouDNS API & Resellers, create a dedicated API user or sub-user, restrict it to the relevant zone and restrict source IP where practical. Certificate transparency logs can reveal the hostname. DNS-01 does not require WAN forwarding or a public A record.
+- Caddy accepts connections on the CT's IPv4 interfaces, with TCP 80 for redirects and TCP 443 for HTTPS. Control access using your firewall. The application binds to 127.0.0.1:3080. No client subnet list is required.
 
-1. Reserve the reported CT address in DHCP. In pfSense, add a **DNS Resolver → Host Override** mapping the hostname to that address. For `home.example.com`, enter host `home` and domain `example.com`.
-2. Open **https://home.example.com** using your own hostname. The installer disables HTTP redirects. A connection refusal on plain HTTP can be normal.
-3. For a fresh install, sign in as `admin`. Retrieve the generated password from the PVE node with `pct exec 105 -- cat /root/launchy-initial-password`. Change it in Launchy, verify the new login, then run `pct exec 105 -- rm /root/launchy-initial-password`. Migrated accounts retain their passwords.
-4. Test from a workstation using your hostname. The second command sends an empty registration request and creates no account.
+## Prompts
+
+| Prompt | Answer |
+|---|---|
+| CT confirmation | For existing installations, repeat the ID after checking your backup |
+| Resolver | Enter the resolver IPv4 address or leave the first prompt blank to inherit settings |
+| Internal FQDN | For example, home.example.com without scheme or port |
+| ACME email | Your certificate contact email |
+| Allow self-registration | Yes or no, with no default. No blocks the registration path through Caddy. Local user creation remains available |
+| ClouDNS API ID | Numeric ID or `sub:12345` for a sub-user |
+| API password | Enter at the hidden prompt. Protect /etc/launchy/dns.env and any CT backups |
+
+Explicit resolvers must return IPv4 addresses for both Debian repository hosts. Enter a new IP or repeat the same IP after a failure. Type q, quit or exit to cancel. The installer also checks the CT route, DNS as _apt and actual APT repository access before requesting credentials.
+
+**Private network fetching defaults to enabled.** This permits internal favicon retrieval and other server-side URL requests to private services. Limit access to trusted users, particularly if self-registration is enabled. Use `launchy private-fetch disable` to turn it off.
+
+## First login
+
+Reserve the reported IP in DHCP and configure your pfSense DNS Resolver host override. For home.example.com set host home, domain example.com and the new CT address. If replacing an old CT, check its MAC reservation and update the DNS record.
+
+On the PVE node, replace 105 with the reported CTID.
+
+```bash
+pct exec 105 -- cat /root/launchy-initial-password
+pct exec 105 -- launchy status
+```
+
+Open the HTTPS hostname and sign in as admin with the generated password. Change it, verify the new login and remove the initial password file with `pct exec 105 -- rm /root/launchy-initial-password`. Existing installations retain their passwords during migration.
+
+From a workstation, verify the dashboard, redirect and registration policy. The empty request creates no account.
 
 ```bash
 curl -I https://home.example.com/
+curl -I http://home.example.com/
 curl -i -H 'Content-Type: application/json' -d '{}' https://home.example.com/api/auth/register
 ```
 
-Expect HTTP 200 for the dashboard and either HTTP 403 if you chose **No** or an application error about missing fields if you chose **Yes**. Caddy enforces this setting only on HTTPS. The local API remains available. Downloading a newer installer does not change a running site's registration setting.
+Expect a successful HTTPS response and a redirect from HTTP on new installs. Registration returns 403 when blocked or a missing-fields error when allowed.
 
-## Manage Launchy inside the LXC
+## Management
 
-Enter with `pct enter 105` on the node. Run as root.
+Enter the CT with `pct enter 105`. Run these commands as root **inside** the CT.
 
 | Command | Purpose |
 |---|---|
-| launchy status | Show current revision, last check, backup IDs and service status |
-| launchy check | Compare against upstream main without deploying |
-| launchy version | Print installed Git revision |
-| launchy update | Manually build upstream main, back up, deploy, check and revert on failure |
-| launchy backup | Briefly stop Launchy and save data and .env |
-| launchy restore ID | Restore a selected local backup after confirmation |
-| launchy rollback | Restore the snapshot from before the last deployment or restore |
-| launchy user-add alice | Create an account with a hidden password prompt |
-| launchy logs | Follow application logs |
-| launchy restart | Restart and check Launchy |
+| `launchy status` | Show services, revision, last check and backup IDs |
+| `launchy version` | Print the installed application Git revision |
+| `launchy check` | Check upstream main without deploying |
+| `launchy update` | Build, back up and deploy a changed revision with rollback on failure |
+| `launchy self-update` | Fetch the manager from this repository's main branch, display its hash and require UPDATE to install |
+| `launchy extensions` | Rebuild the Chromium ZIP from the installed revision |
+| `launchy registration enable` / `disable` | Change Caddy registration policy and restart Caddy |
+| `launchy private-fetch enable` / `disable` | Change the application environment and restart or recreate the backend |
+| `launchy user-add alice` | Create a user with a password of at least 12 characters |
+| `launchy backup` | Briefly stop Launchy and save its data and environment |
+| `launchy restore ID` | Restore a listed backup after typing RESTORE |
+| `launchy rollback` | Restore the previous deployment snapshot after confirmation |
+| `launchy restart` | Restart and check the application |
+| `launchy logs` | Follow application logs |
 
-Use a password of at least 12 characters for `launchy user-add`. Enter `RESTORE` when prompted to confirm a restore or rollback.
+Check results are local, with a daily timer and up to an hour of randomized delay. No automatic application deployment or push notification is configured. Caddy renews certificates automatically. Maintain Caddy, the OS and runtime separately. Review changes before updating tools. If the repository is private, use a downloaded installer with --update-tools instead of self-update.
 
-The daily timer checks main within an hour after midnight, with catch-up after downtime. Results appear in launchy status and the journal. There are no push notifications or automatic application deployments. Review main before updating. Caddy renews certificates automatically. Caddy binary, Docker and OS maintenance are separate manual tasks.
+The native manager stages releases under /opt/launchy/releases and switches /opt/launchy/current. It adjusts the upstream listener to loopback and refuses an unrecognized listener pattern. App data and secrets remain in /opt/launchy/data and /opt/launchy/.env. Local backups in /var/lib/launchy-manager/backups require a matching native release or Docker image. Restores replace application data, including changes since the backup. Keep separate full CT backups, monitor free space and retain needed releases and images. Automatic deletion is disabled.
 
-Backups are in /var/lib/launchy-manager/backups. They rely on the matching local Docker image. Avoid image pruning. Restores replace all application data including changes made since the snapshot. Keep independent full CT backups and monitor disk usage. There is no automatic backup deletion. A root-page HTTP check cannot verify every application feature.
+## Browser extension
 
-## Brave, Chrome and Edge
+In Brave, download `https://home.example.com/launchy-extension-chromium.zip` using your actual hostname. Extract it to a permanent folder. Open `brave://extensions`, enable Developer mode and choose **Load unpacked**. Select the directory containing manifest.json, enter your HTTPS address and sign in. Chrome and Edge use equivalent extension pages. The upstream extension requests access to all sites.
 
-New images built by this installer package the upstream Chromium extension before Docker builds the image. Download `/launchy-extension-chromium.zip` from your HTTPS site, extract it to a permanent folder, and open `brave://extensions` (or the equivalent browser extensions page). Enable Developer mode and choose **Load unpacked**. Select the folder containing `manifest.json`. Enter your HTTPS Launchy address and sign in. The extension requests access to all sites so it can connect to a self-hosted URL.
+For an older managed CT, run `bash launchy-pve.sh --update-tools 105` on PVE and then `pct exec 105 -- launchy extensions`. A ZIP copied into an old Docker container may need rebuilding after container recreation. Newly built images include it. Firefox signing is not included.
 
-Older managed CTs retain their installed management script. Downloading this installer or restarting an existing container does not add the ZIP. If the server returns “Extension not found”, download the [upstream source](https://github.com/Progerance/launchy/archive/refs/heads/main.zip), extract it, and load the `extensions/chromium` folder directly. No server changes are required.
+## In-place migration
+
+Back up the entire running managed Docker CT first. Run `bash launchy-pve.sh --migrate 105` on PVE and confirm the ID. The installer prepares the same Git revision under Node.js, captures a local backup, stops the Docker app, disables its automatic restart and switches to systemd. It retains the existing Caddy configuration, certificate storage, registration policy and credentials. Older Caddy configurations may still disable redirects. Docker and its stopped container remain installed. Do not start both against the same database.
+
+If activation fails, the installer attempts to restore the Docker snapshot. Use your full PVE backup for a complete reversal. The application rollback command restores application state within the active runtime. Migration is unnecessary for a clean installation.
 
 ## Troubleshooting
 
-Run the following inside the CT. Check for Caddy on port 443, a loopback-only Docker mapping and a working backend.
+- **DNS failure** — Verify DHCP, VLAN, default route and resolver access over UDP/TCP 53. The preflight reports root and _apt results. New and resumed CTs repair a root-owned 0700 /etc directory non-recursively and restore read access to an unreadable regular resolver file where applicable.
+- **Interrupted setup** — Resume requires a stopped unprivileged Debian 13 CT named launchy. Preserve its launchy-native or launchy-docker tag. Resume is for pre-deployment failures. It rejects an existing database or managed release on native installs. For deployed instances inspect the services instead.
+- **HTTPS unavailable** — Check the DNS override and Caddy logs. Caddy retries ACME. Check API user type, zone permission, outbound IP restrictions, propagation and CAA records. After correcting credentials restart launchy-caddy. Do not post the contents of dns.env.
+- **Older Caddy bind failure** — If a previous version pinned an obsolete DHCP address, change only that bind directive to `bind 0.0.0.0` in /var/lib/launchy-caddy/Caddyfile, then restart launchy-caddy.
+
+Run inside the CT for diagnostics.
 
 ```bash
 ip -br -4 addr show eth0
 ss -nltp
 curl -I http://127.0.0.1:3080/
-systemctl status launchy-caddy --no-pager -l
-```
-
-If HTTPS works in curl but a browser refuses the connection, enter the full HTTPS URL and compare the client's DNS result with the CT address. Check whether browser Secure DNS or a proxy bypasses the local DNS override.
-
-
-```bash
-journalctl -u launchy-caddy -n 60
-journalctl -u launchy-check -n 30
+journalctl -u launchy-caddy -n 60 --no-pager
+journalctl -u launchy-check -n 30 --no-pager
 systemctl list-timers launchy-check.timer
-docker port launchy
 df -h /
 ```
 
-For ACME failures check the API ID type, zone permissions, outbound IP restrictions, public DNS propagation and CAA. After editing /etc/launchy/dns.env run systemctl restart launchy-caddy. Caddy retries issuance. Do not rerun a fresh installation to fix certificate errors. If migration fails, inspect the CT and restore the pre-migration PVE backup if needed.
+For native services use `journalctl -u launchy -n 60 --no-pager`. For Docker use `docker logs --tail 60 launchy`.
 
-[ClouDNS module](https://github.com/caddy-dns/cloudns) · [Caddy HTTPS](https://caddyserver.com/docs/automatic-https) · [Launchy](https://github.com/Progerance/launchy)
-
-### Resume an interrupted installation
-
-Run `pct status 105` on the PVE node. The resume path requires a **stopped, unprivileged Debian 13 CT named launchy**. It supports two stages.
-
-- Before Docker and application setup, including a failed DNS or APT check.
-- After Docker, Caddy and management files were staged, but before deployment. Recovery preserves the JWT secret, checks D-Bus and Docker and reuses Caddy if the ClouDNS module is present. Re-enter the requested settings and credentials. Existing application data, a managed revision or a Launchy container prevent this recovery path.
-
-When DNS fails inside the CT, the installer stops it before asking for another resolver. Quitting leaves it stopped. Use `bash launchy-pve.sh --resume 105` to continue. If the default route is missing, check the VLAN, DHCP gateway and bridge. If both root and `_apt` fail DNS, check access to the resolver on UDP and TCP 53.
-
-If only `_apt` fails, inspect the reported directory and file modes. For new or resumed installs, the script corrects a root-owned, non-symlink CT `/etc` from 0700 to 0755 without changing its contents recursively. It can also restore read access to a root-owned regular `/etc/resolv.conf`. Other access failures stop with diagnostics.
-
-### Repair a stale Caddy address
-
-If the service journal says “cannot assign requested address” for an old DHCP address, run these commands as root inside the CT. They replace only an IPv4 bind line in the installer-generated configuration. Systemd validates the file on restart.
-
-```bash
-ip -4 -br addr show dev eth0
-sed -Ei.bak 's/^[[:space:]]*bind [0-9.]+$/    bind 0.0.0.0/' /var/lib/launchy-caddy/Caddyfile
-systemctl restart launchy-caddy
-ss -lntp 'sport = :443'
-```
-
-Check the DNS override against the current eth0 address. The .bak file retains the previous configuration. No reinstall is needed.
+[Launchy upstream](https://github.com/Progerance/launchy) · [ClouDNS module](https://github.com/caddy-dns/cloudns) · [Caddy HTTPS](https://caddyserver.com/docs/automatic-https)
