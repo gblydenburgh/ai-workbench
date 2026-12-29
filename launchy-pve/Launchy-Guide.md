@@ -1,6 +1,6 @@
 # Launchy on Proxmox VE
 
-This guide covers [installer 0535e44](https://github.com/gblydenburgh/ai-workbench/blob/0535e44a76556a89818fd2792abb21bc88668450/launchy-pve/launchy-pve.sh). It runs Launchy in Docker inside a Debian 13 LXC. Caddy handles HTTPS and renews certificates through ClouDNS DNS-01. The installer checks for application updates daily. You decide when to deploy them.
+This guide covers [installer c12f023](https://github.com/gblydenburgh/ai-workbench/blob/c12f023e12d70f56fde8978645eff9e73f72ad1c/launchy-pve/launchy-pve.sh). It runs Launchy in Docker inside a Debian 13 LXC. Caddy handles HTTPS and renews certificates through ClouDNS DNS-01. The installer checks for application updates daily. You decide when to deploy them.
 
 ## Choose the right command
 
@@ -21,8 +21,8 @@ Replace `105` with your container ID (CTID). Run installer commands as root on t
 Run this on the PVE node. The URL selects the exact installer reviewed for this guide. The checksum must report `OK` before you run it.
 
 ```bash
-curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/0535e44a76556a89818fd2792abb21bc88668450/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
-echo '4948162a2ff90fff6933428c30714f1cb5c26fe6afbdbe13e4cdc882d33170b0  launchy-pve.sh' | sha256sum -c - &&
+curl -fSL https://raw.githubusercontent.com/gblydenburgh/ai-workbench/c12f023e12d70f56fde8978645eff9e73f72ad1c/launchy-pve/launchy-pve.sh -o launchy-pve.sh &&
+echo 'a0c070d2a745b161fa2ddac4c69696e90d5098c17ab5c4a39bbf42bd49ffd798  launchy-pve.sh' | sha256sum -c - &&
 bash -n launchy-pve.sh
 ```
 
@@ -36,6 +36,17 @@ If GitHub requires authentication, download the linked revision while signed in 
 - Choose a hostname in a registered zone you manage at ClouDNS. Create a dedicated API user or sub-user under **API & Resellers** with access to that zone. Restrict source IPs if your outbound address is stable. Certificate transparency logs can reveal the hostname.
 - Allow outbound DNS and web access for Debian, Docker, GitHub, Caddy, ClouDNS and ACME. Caddy uses `1.1.1.1` and `9.9.9.9` for DNS propagation checks. DNS-01 requires no inbound WAN forwarding or public A record.
 - Control access to TCP 443 on your firewall. Caddy listens on all CT IPv4 interfaces without a client subnet filter. The Docker backend listens on `127.0.0.1:3080` inside the CT.
+
+## Private network fetching
+
+The installer defaults to `ALLOW_PRIVATE_FETCH=1` in `/opt/launchy/.env` so Launchy can retrieve icons for internal sites. This also lets other server-side fetch features reach private services. Limit access to trusted users, especially if you enable self-registration. Resuming or migrating preserves an explicit value, including `0`. Downloading the installer does not change an already running deployment.
+
+To opt out on a managed CT, set `ALLOW_PRIVATE_FETCH=0` in that file and recreate the container as root inside the CT. Use the same procedure with `1` to enable it on an older installation.
+
+```bash
+LAUNCHY_IMAGE="launchy-local:$(cat /var/lib/launchy-manager/revision)" docker compose -p launchy -f /var/lib/launchy-manager/compose.yaml up -d --force-recreate --pull never
+docker exec launchy printenv ALLOW_PRIVATE_FETCH
+```
 
 ## Install and answer the prompts
 
